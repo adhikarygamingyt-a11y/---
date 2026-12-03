@@ -1,0 +1,383 @@
+import { ArrowLeft, Copy, Play, Trophy } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { getDefaultModeImage } from '../assets/modeArtwork';
+import { DEFAULT_LOGO_URL } from '../firebase';
+import {
+  PublicSettings,
+  Tournament,
+  TournamentCredentials,
+  TournamentRegistration,
+} from '../types/ag';
+import { modeToBannerId } from '../utils/imageUtils';
+import { AgCoinIcon } from './AgCoinIcon';
+import { PlayStoreBannerAd, PlayStoreRewardedAdModal } from './PlayStoreAdCard';
+
+export type MatchFilterTab = 'upcoming' | 'ongoing' | 'results';
+
+interface MatchBrowserProps {
+  title: string;
+  onlyMine?: boolean;
+  tournaments: Tournament[];
+  modeBanners: Record<string, string>;
+  myRegistrations: Record<string, TournamentRegistration>;
+  myCredentials: Record<string, TournamentCredentials | null>;
+  pubSet: PublicSettings;
+  activeTab: MatchFilterTab;
+  setActiveTab: (tab: MatchFilterTab) => void;
+  onBack: () => void;
+  onJoinMatch: (t: Tournament) => void;
+  onCopyRoom: (text: string, label: string) => void;
+  onOpenLeaderboard: () => void;
+}
+
+export function MatchBrowser({
+  title,
+  onlyMine = false,
+  tournaments,
+  modeBanners,
+  myRegistrations,
+  myCredentials,
+  pubSet,
+  activeTab,
+  setActiveTab,
+  onBack,
+  onJoinMatch,
+  onCopyRoom,
+  onOpenLeaderboard,
+}: MatchBrowserProps) {
+  const logoSrc = pubSet.logoUrl || DEFAULT_LOGO_URL;
+  const [watchJoinTarget, setWatchJoinTarget] = useState<Tournament | null>(null);
+  const [watchSecondsLeft, setWatchSecondsLeft] = useState(5);
+
+  useEffect(() => {
+    if (!watchJoinTarget) return undefined;
+    if (watchSecondsLeft <= 0) {
+      const target = watchJoinTarget;
+      setWatchJoinTarget(null);
+      onJoinMatch(target);
+      return undefined;
+    }
+    const timer = setTimeout(() => setWatchSecondsLeft((s) => s - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [watchJoinTarget, watchSecondsLeft, onJoinMatch]);
+
+  const adDuration = Math.max(3, Math.min(30, Number(pubSet.adDurationSeconds ?? 5)));
+
+  const handleJoinClick = (t: Tournament) => {
+    if (t.fee === 0 && pubSet.playAdsEnabled !== false) {
+      setWatchSecondsLeft(adDuration);
+      setWatchJoinTarget(t);
+      return;
+    }
+    onJoinMatch(t);
+  };
+
+  const filteredByTab = tournaments.filter((t) => {
+    if (onlyMine && !myRegistrations[t.id]) return false;
+    if (activeTab === 'upcoming') return t.status === 'open' || t.status === 'closed';
+    if (activeTab === 'ongoing') return t.status === 'ongoing';
+    return t.status === 'done';
+  });
+
+  const bannerOf = (t: Tournament) =>
+    t.banner || modeBanners[t.mode] || modeBanners[modeToBannerId(t.mode)] || getDefaultModeImage(t.mode);
+
+  return (
+    <div className="space-y-4 pb-10 relative">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={onBack}
+          className="w-11 h-11 rounded-full bg-[#131e3d] border border-[#223564] flex items-center justify-center text-white shrink-0"
+          aria-label="Go back"
+        >
+          <ArrowLeft className="w-5 h-5" />
+        </button>
+        <h1 className="text-base font-extrabold tracking-wide text-white uppercase truncate">
+          {title}
+        </h1>
+        <div className="w-11" />
+      </div>
+
+      {/* Sub Tabs */}
+      <div className="grid grid-cols-3 border-b border-[#1c2b52]">
+        {(
+          [
+            { id: 'upcoming' as MatchFilterTab, label: 'UPCOMING' },
+            { id: 'ongoing' as MatchFilterTab, label: 'ONGOING' },
+            { id: 'results' as MatchFilterTab, label: 'RESULTS' },
+          ] as const
+        ).map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => setActiveTab(item.id)}
+            className={`py-3 text-xs font-extrabold tracking-wider transition-colors border-b-2 ${
+              activeTab === item.id
+                ? 'border-[#f5b727] text-[#f5b727]'
+                : 'border-transparent text-[#cbd5e1] hover:text-white'
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Match List */}
+      {filteredByTab.length > 0 ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {filteredByTab.map((t) => {
+            const myReg = myRegistrations[t.id];
+            const creds = myCredentials[t.id];
+            const isFull = t.filledSlots >= t.slots;
+            const pct = Math.min(100, Math.round((t.filledSlots / Math.max(1, t.slots)) * 100));
+            const bImg = bannerOf(t);
+
+            return (
+              <div
+                key={t.id}
+                className="rounded-2xl bg-white text-slate-900 overflow-hidden shadow-lg border border-slate-200 flex flex-col"
+              >
+                {/* Show banner for upcoming matches or custom banner */}
+                {activeTab === 'upcoming' || t.banner ? (
+                  <div className="relative h-44 bg-[#08122b] overflow-hidden">
+                    <img
+                      src={bImg}
+                      alt={t.title}
+                      className="w-full h-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
+                    <div className="absolute top-3 left-3 flex items-center gap-2">
+                      <img
+                        src={logoSrc}
+                        alt={pubSet.appName}
+                        className="w-8 h-8 rounded-full border border-white/40 object-cover"
+                      />
+                      <span className="px-2.5 py-0.5 rounded-md bg-black/70 text-[10px] font-extrabold text-sky-300 uppercase tracking-wider">
+                        {t.mode}
+                      </span>
+                    </div>
+                    <div className="absolute bottom-2.5 left-3 right-3 flex items-end justify-between gap-2">
+                      <span className="text-lg font-black uppercase tracking-tight text-amber-300 drop-shadow">
+                        {t.matchType || 'Squad'} · {t.mode}
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="p-4 flex-1 flex flex-col justify-between space-y-3">
+                  {/* Title Row */}
+                  <div className="flex items-start gap-3">
+                    <img
+                      src={logoSrc}
+                      alt={pubSet.appName}
+                      className="w-11 h-11 rounded-full object-cover border border-slate-200 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-extrabold text-slate-900 leading-snug">
+                        {t.title} {t.shortId ? t.shortId : ''}
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">{t.time || 'Schedule TBA'}</p>
+                    </div>
+                  </div>
+
+                  {/* 2x3 Stats Grid */}
+                  <div className="grid grid-cols-3 gap-y-3 gap-x-2 text-center pt-1">
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500 uppercase block">
+                        PRIZE POOL
+                      </span>
+                      <span className="inline-flex items-center justify-center gap-1 text-sm font-extrabold text-slate-900 tabular-nums mt-0.5">
+                        <AgCoinIcon size="xs" />
+                        {t.prize}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500 uppercase block">
+                        PER KILL
+                      </span>
+                      <span className="inline-flex items-center justify-center gap-1 text-sm font-extrabold text-slate-900 tabular-nums mt-0.5">
+                        <AgCoinIcon size="xs" />
+                        {t.perKill ?? 0}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500 uppercase block">
+                        ENTRY FEE
+                      </span>
+                      <span className="inline-flex items-center justify-center gap-1 text-sm font-extrabold text-slate-900 tabular-nums mt-0.5">
+                        <AgCoinIcon size="xs" />
+                        {t.fee}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500 uppercase block">
+                        TYPE
+                      </span>
+                      <span className="text-xs font-extrabold text-slate-900 block mt-0.5">
+                        {t.matchType || 'Squad'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500 uppercase block">
+                        VERSION
+                      </span>
+                      <span className="text-xs font-extrabold text-slate-900 block mt-0.5">
+                        {t.version || 'TPP'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500 uppercase block">
+                        MAP
+                      </span>
+                      <span className="text-xs font-extrabold text-slate-900 uppercase block mt-0.5 truncate">
+                        {t.map || 'BERMUDA'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Room Details for Registered Players */}
+                  {myReg ? (
+                    <div className="rounded-xl bg-slate-100 border border-slate-200 p-2.5 text-xs">
+                      <div className="flex items-center justify-between font-bold text-emerald-700 mb-1">
+                        <span>Registered · Slot #{myReg.slot}</span>
+                        {creds?.room ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onCopyRoom(
+                                `Room ID: ${creds.room} | Pass: ${creds.rpass || 'None'}`,
+                                'Room details'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-[#1a6eff] hover:underline"
+                          >
+                            <Copy className="w-3 h-3" />
+                            Copy
+                          </button>
+                        ) : null}
+                      </div>
+                      <div className="flex justify-between font-mono text-[11px] text-slate-700">
+                        <span>ID: {creds?.room || 'Pending'}</span>
+                        <span>Pass: {creds?.rpass || 'Pending'}</span>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* Footer CTA */}
+                  {activeTab === 'upcoming' ? (
+                    <div className="pt-1 space-y-2">
+                      <div className="h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                        <div
+                          className="h-full bg-purple-600 rounded-full"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <p
+                            className={`text-[11px] font-semibold ${
+                              isFull ? 'text-red-600' : 'text-slate-600'
+                            }`}
+                          >
+                            {isFull
+                              ? 'No Spots Left! Match is Full.'
+                              : `${t.slots - t.filledSlots} Spots Left`}
+                          </p>
+                          <p className="text-[11px] font-bold text-slate-500 tabular-nums">
+                            {t.filledSlots}/{t.slots}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(myReg) || isFull || t.status !== 'open'}
+                          onClick={() => handleJoinClick(t)}
+                          className={`px-4 h-10 rounded-lg text-xs font-extrabold uppercase tracking-wide transition-colors inline-flex items-center gap-1.5 ${
+                            myReg
+                              ? 'bg-emerald-600 text-white'
+                              : isFull || t.status !== 'open'
+                              ? 'bg-slate-400 text-white cursor-not-allowed'
+                              : t.fee === 0 && pubSet.playAdsEnabled !== false
+                              ? 'bg-white border-2 border-[#1a6eff] text-[#1a6eff] hover:bg-sky-50'
+                              : 'bg-[#1a6eff] hover:bg-[#1359d6] text-white'
+                          }`}
+                        >
+                          {myReg ? (
+                            `Slot #${myReg.slot}`
+                          ) : isFull ? (
+                            'MATCH FULL'
+                          ) : t.status === 'closed' ? (
+                            'CLOSED'
+                          ) : t.fee === 0 && pubSet.playAdsEnabled !== false ? (
+                            <>
+                              <Play className="w-3.5 h-3.5 fill-current" />
+                              <span>WATCH JOIN</span>
+                            </>
+                          ) : (
+                            'JOIN NOW'
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  ) : activeTab === 'results' ? (
+                    <div className="pt-1">
+                      {t.winnerIgn ? (
+                        <div className="rounded-lg border border-emerald-500/40 bg-emerald-50 px-3 py-2 text-center text-xs font-extrabold text-emerald-700">
+                          Winner: {t.winnerIgn} (+{t.prize} coins)
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-slate-300 py-2 text-center text-xs font-extrabold text-[#1a91ff] uppercase">
+                          {myReg ? `PLAYED · SLOT #${myReg.slot}` : 'NOT JOINED'}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-lg bg-amber-50 border border-amber-300 py-2 text-center text-xs font-extrabold text-amber-800 uppercase">
+                      Match Live Now · Check Room ID Above
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-8 text-center">
+          <p className="text-sm text-[#94a3b8]">No {activeTab} matches in this category yet.</p>
+        </div>
+      )}
+
+      {/* Sponsored Google Play Store Ad Card */}
+      <PlayStoreBannerAd pubSet={pubSet} seedIndex={1} />
+
+      {/* Rewarded Play Store Ad for Free Match WATCH JOIN */}
+      <PlayStoreRewardedAdModal
+        open={Boolean(watchJoinTarget)}
+        pubSet={pubSet}
+        secondsLeft={watchSecondsLeft}
+        totalSeconds={adDuration}
+        title={
+          watchJoinTarget
+            ? `Unlocking Free Slot · ${watchJoinTarget.title}`
+            : 'Unlocking Free Match'
+        }
+        subtitle={`Watch this ${adDuration}-second Google Play Store preview to enter the Free Match for 0 coins.`}
+        onCancel={() => setWatchJoinTarget(null)}
+      />
+
+      {/* Floating Trophy Leaderboard Button */}
+      {pubSet.leaderboardEnabled !== false ? (
+        <button
+          type="button"
+          onClick={onOpenLeaderboard}
+          aria-label="Top Players Leaderboard"
+          className="fixed bottom-20 right-4 z-30 w-13 h-13 rounded-full bg-purple-600 hover:bg-purple-500 text-white shadow-[0_8px_24px_rgba(147,51,234,0.45)] flex items-center justify-center transition-transform active:scale-95"
+        >
+          <Trophy className="w-6 h-6" />
+        </button>
+      ) : null}
+    </div>
+  );
+}

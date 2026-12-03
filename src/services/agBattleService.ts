@@ -1,0 +1,2738 @@
+import {
+  createUserWithEmailAndPassword,
+  deleteUser,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  updatePassword,
+  updateProfile,
+  User,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  ADMIN_EMAIL,
+  auth,
+  db,
+  DEFAULT_LOGO_URL,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
+import {
+  PaymentRequest,
+  PaymentSettings,
+  PublicSettings,
+  ReferralClaim,
+  RewardLogType,
+  Tournament,
+  TournamentCredentials,
+  TournamentMatchType,
+  TournamentMode,
+  TournamentSlot,
+  TournamentStatus,
+  TournamentVersion,
+  UserProfile,
+  WithdrawalMethod,
+  WithdrawalRequest,
+} from '../types/ag';
+import { makeRefCode, modeToBannerId } from '../utils/imageUtils';
+
+export const DEFAULT_WHATSAPP_CHANNEL_URL =
+  'https://whatsapp.com/channel/0029VbEtqRbD8SE7GLwJf43m';
+
+const LEGACY_SHORT_RULES_PREFIX = '1. Join the room at least 10 minutes before match start time.';
+
+export const DEFAULT_TOURNAMENT_RULES = `🏆 𝐀𝐆 𝐁𝐀𝐓𝐓𝐋𝐄 🇮🇳
+🔥 OFFICIAL TOURNAMENT RULES 🔥
+
+📌 1. Registration Rules
+
+- 📝 All players must register before the deadline.
+- 🎮 Correct in-game name (IGN) and UID must be submitted.
+- 💰 Entry fee must be paid to confirm registration, if applicable.
+- 🚫 No changes to registered players or teams after registration closes.
+
+⚔️ 2. Fair Play Rules
+
+- 🚫 Hacking, cheating, scripts, macros, or third-party tools are strictly prohibited.
+- ⚠️ Exploiting bugs or glitches for an unfair advantage is not allowed.
+- 🤝 Teaming with opponents is strictly prohibited.
+- 🏅 Every player must maintain fair play.
+
+🤝 3. Player Conduct
+
+- 🙏 Respect all players, organizers, and tournament staff.
+- 🤬 Abusive language, harassment, or threats are not allowed.
+- 📢 Report any issue to the organizer with valid proof.
+
+🎮 4. Match Rules
+
+- ⏰ Players must join the match on time.
+- 🔑 Room ID and password will be shared by the organizer.
+- 📜 Follow all instructions given by the tournament staff.
+- 📶 Disconnection or device issues will not automatically result in a remake.
+- 📸 Match results may be verified through screenshots or recordings.
+
+❌ 5. Disqualification
+A player or team may be disqualified for:
+
+- 🛑 Using hacks or cheats.
+- 🆔 Providing false registration details.
+- 👤 Playing with an unregistered account.
+- 🤝 Deliberate teaming or unfair gameplay.
+- 😡 Misbehaving with players or organizers.
+- ⚠️ Violating tournament rules.
+
+📢 6. Important Notice
+
+- 💸 Entry fees are non-refundable after registration confirmation, except if the tournament is cancelled by the organizer.
+- ⚖️ The organizer's decision will be final in all disputes.
+- 🔄 The organizer reserves the right to modify rules when necessary.
+- ✅ By participating, all players agree to follow the tournament rules.
+
+🔥 PLAY FAIR • FIGHT HARD • WIN BIG 🔥
+🇮🇳 𝐀𝐆 𝐁𝐀𝐓𝐓𝐋𝐄 – LET THE BATTLE BEGIN! 🏆`;
+
+export const DEFAULT_SUPPORT_EMAIL = 'support.agbattle@gmail.com';
+export const DEFAULT_TELEGRAM_HANDLE = '@AGBATTLEHELP';
+export const DEFAULT_TELEGRAM_URL = 'https://t.me/AGBATTLEHELP';
+export const DEFAULT_INSTAGRAM_HANDLE = '@agbattleop';
+export const DEFAULT_INSTAGRAM_URL = 'https://instagram.com/agbattleop';
+
+export function normalizeInstagramUrl(raw?: string): string {
+  const val = (raw || '').trim();
+  if (!val || val.toLowerCase().includes('agbattle_official')) {
+    return DEFAULT_INSTAGRAM_URL;
+  }
+  if (val.startsWith('@')) {
+    const clean = val.slice(1).trim();
+    return clean ? `https://instagram.com/${clean}` : DEFAULT_INSTAGRAM_URL;
+  }
+  if (/^[a-zA-Z0-9._]{2,40}$/.test(val)) {
+    return `https://instagram.com/${val}`;
+  }
+  if (/^https?:\/\//i.test(val)) {
+    return val;
+  }
+  return `https://instagram.com/${val.replace(/^\/+/, '')}`;
+}
+
+export function extractInstagramHandle(raw?: string): string {
+  const val = (raw || '').trim();
+  if (!val || val.toLowerCase().includes('agbattle_official')) {
+    return DEFAULT_INSTAGRAM_HANDLE;
+  }
+  if (val.startsWith('@')) return val;
+  const match = val.match(/instagram\.com\/([^/?#]+)/i);
+  if (match && match[1]) {
+    return `@${match[1].replace(/^@/, '')}`;
+  }
+  return DEFAULT_INSTAGRAM_HANDLE;
+}
+
+export const DEFAULT_OFFICIAL_ANNOUNCEMENT_TITLE = '𝐀𝐆 𝐁𝐀𝐓𝐓𝐋𝐄 OFFICIAL RULES';
+
+export const DEFAULT_OFFICIAL_ANNOUNCEMENT_BODY = `📜 *𝐀𝐆 𝐁𝐀𝐓𝐓𝐋𝐄 RULES* 📜
+
+*1. 🆓 FREE TO PLAY*
+> AAPKO BAS ADS DEKHNA HAI, PHIR AAPKO COIN MILEGA 💰
+
+*2. ⚔️ FREE MATCH*
+> ADS DEKHNE KE BAAD MATCH JOIN HOGA 🪙
+
+*3. 💸 WIN COIN WITHDRAWAL*
+> ONLY WINNING COIN HI WITHDRAWAL HOGA ✅
+
+*4. ⚠️ IMPORTANT NOTICE*
+> WITHDRAWAL COIN KABHI BHI CHANGE HO SAKTA HAI 📈
+
+*5. 📢 PROFIT*
+> JITNA JYADA SUPPORT KAROGE UTNA PROFIT MILEGA 🚀
+
+*6. 📖 RULES IMPORTANT*
+> RULES PEHLE READ KARE SAMJHE 🙏
+
+*7. 🚨 DHYAN RAHE*
+> RULES BREAK KAROGE TO BAN KIYA JAYEGA 🚫
+
+📢 Please Read Carefully Before Joining Any Match 🔴
+
+---
+
+⚠️ General Guidelines
+
+1️⃣ Check all rules before joining the match ‼️
+2️⃣ All Mode Ryden – BAN 🚫
+3️⃣ Multiple accounts are strictly not allowed 🚷
+
+If any information such as Game ID, Withdrawal ID, UPI details, or any other identifying details are found to be the same between two accounts, both accounts will be permanently banned.
+
+🚫 No excuses will be accepted, including:
+"It's my brother's account" or "It's my friend's account."
+
+NO EXCUSES • NO APPEAL • PERMANENT BAN
+
+4️⃣ POV / Screen Recording is compulsory for ALL players
+You must save your POV for 24 hours 🎥
+After 24 hours, you may delete it.
+
+5️⃣ Match Limit Rules (CS / Lone Wolf / Others)
+• CS + Lone Wolf (1v1 / 2v2) = 12 matches per day
+• One Mode only = Max 10 matches per day
+• Lone Wolf ₹10 Entry = Max 16 matches
+• BR Full Map = No limit
+• Survival = No limit
+
+❌ Continuous matches not allowed:
+Wrong: 10:00 → 10:10 → 10:20 → 10:30 → 10:40 → 10:50 → 11:00
+✅ Right: 10:00 → 10:10 → 10:40 → 11:00 → 11:30
+
+⚠️ Exceeding limit = ₹100 penalty (₹50 for every 5 extra matches).
+Any violation of match limits or timing rules may lead to penalty or further action.
+
+6️⃣ Chat & Dealing Rule
+Abusive language, sharing personal numbers, or any internal / external dealing in chats is strictly prohibited. Penalty or permanent BAN based on severity.
+
+If your game profile bio, custom room, or anywhere on the platform contains:
+"Panel Seller" • "Hack Seller" • Any hack / panel selling related text
+➡️ YOU WILL BE BANNED INSTANTLY
+🚫 NO REASON 🚫 NO WARNING 🚫 NO POV REQUEST
+
+---
+
+🕒 ID & Password Timing Rule
+
+If match time is 10:00 AM, ID & Pass will be shared 9:55 to 10:05.
+
+⏳ 5-minute wait = starts only after ID & Pass is shared.
+
+📌 Example 1:
+Shared at 9:57 → wait till 10:02
+
+📌 Example 2:
+Shared at 10:05 → wait till 10:10
+
+⚠️ No extra 5 mins after match time.
+➡️ Waiting time starts only after ID & Pass is shared.
+
+---
+
+🎯 Important Rules for Joining
+
+1️⃣ Enter your Free Fire ID Game Name only.
+2️⃣ ❌ No stylish, fancy, symbol fonts.
+3️⃣ ✅ Only simple plain names get prizes.
+
+📌 Wrong (❌): AGBATTLE , 𝒜𝒢𝐵𝒜𝒯𝒯𝐿𝐸 , AGBatTLE
+📌 Correct (✅): AGBATTLE , Agbattle , agbattle
+
+💡 If your in-game name has symbols, type it simply in the app.
+
+---
+
+🔎 POV Request Rule
+
+POV is compulsory for ALL and must be saved for 24 hours.
+You can request opponent's POV only with proper proof.
+Must be requested within 1 hour of match ending.
+⛔ After 1 hour → No help / no POV support.
+FIRE BUTTON MUST BE 70%+ VISIBLE IN POV.
+❌ If not visible: POV NOT ACCEPTED / NO REFUND / NO PRIZE.
+🚫 Blacklisted / Banned ID → INSTANT BAN
+🚫 POV sharing in support is NOT ALLOWED
+
+---
+
+📱 Device Rule
+✔️ Android & iOS Smartphones
+❌ No PC / Emulator / Tablet
+
+⚠️ OFFICIAL GAME RULE:
+🎮 ONLY OFFICIAL FREE FIRE MAX FROM PLAY STORE / APP STORE IS ALLOWED.
+🚫 No other versions of Free Fire / modified / cloned apps / third-party tools / unofficial game clients
+
+---
+
+📩 Customer Support
+Tap Support Center on Account or Home banner (${DEFAULT_SUPPORT_EMAIL}).
+
+---
+
+🛑 Final Note
+Follow all rules & timings to avoid penalties.
+🙏 Thank You for Cooperating.
+
+🔥 𝐀𝐆 𝐁𝐀𝐓𝐓𝐋𝐄 INDIA'S MOST TRUSTED GAMING & EARNING PLATFORM 🎮⚡`;
+
+export const DEFAULT_CONTACT_TEXT = `Contact Us
+
+Welcome to AG BATTLE Support!
+
+At AG BATTLE, we are committed to providing our users with a smooth, secure, and enjoyable gaming experience. We understand that you may sometimes face issues while using our application, participating in tournaments, making payments, or managing your account.
+
+Our support team is here to help you resolve your concerns and provide the assistance you need.
+
+How Can We Help You?
+
+You can contact us for assistance with the following issues:
+
+Account & Profile Issues
+
+- Account login or registration problems
+- Incorrect profile information
+- Account access or verification issues
+- Username or gaming UID-related queries
+- Account suspension or restriction concerns
+
+Tournament Support
+
+- Tournament registration problems
+- Entry fee-related queries
+- Room ID and Password issues
+- Match schedule or timing questions
+- Tournament result-related concerns
+- Prize distribution or reward queries
+- Reporting unfair gameplay or rule violations
+
+Payment & Wallet Support
+
+- Payment successful but coins not credited
+- Incorrect wallet balance
+- Failed or pending transactions
+- Tournament entry fee confirmation
+- Reward or withdrawal-related questions, if supported
+
+Before Contacting Support
+
+To help us resolve your issue faster, please provide:
+
+- Your registered name
+- Your AG BATTLE User ID
+- Your registered phone number or email, if required
+- A detailed description of your issue
+- Payment screenshot or transaction reference, if applicable
+- Tournament name or match details, if applicable
+
+Please do not share your password, OTP, or other confidential account information with anyone.
+
+Support Hours
+
+Our support team will respond to your queries as soon as possible.
+Response time may vary depending on the number of requests received and the complexity of the issue.
+
+Thank you for being a part of AG BATTLE.
+AG BATTLE Support Team · Play. Compete. Win.`;
+
+export const DEFAULT_ABOUT_TEXT = `About AG BATTLE
+
+Welcome to AG BATTLE 🇮🇳
+
+AG BATTLE is an online gaming and esports tournament platform built for passionate gamers who enjoy competition, teamwork, and the excitement of gaming.
+
+We believe gaming is more than just entertainment. It is a way for people to connect, develop skills, challenge themselves, and become part of a community that shares the same passion.
+
+Our Mission
+
+Our mission is to create an engaging and accessible gaming platform where players can discover tournaments, participate in competitive events, and enjoy an organized gaming experience.
+
+We aim to make tournament participation simple, convenient, and enjoyable for gaming enthusiasts.
+
+Our Vision
+
+Our vision is to build a growing gaming community where players can compete fairly, connect with other gamers, and showcase their gaming abilities.
+
+We want AG BATTLE to become a platform where every player feels welcome and every competition brings excitement.
+
+What We Offer
+
+Online Gaming Tournaments
+AG BATTLE provides tournament-related features that allow players to explore and participate in gaming competitions.
+
+Competitive Gaming Experience
+We aim to provide players with opportunities to test their skills, develop strategies, and compete with other gaming enthusiasts.
+
+Player Community
+We believe in bringing gamers together through shared interests, teamwork, and friendly competition.
+
+Organized Tournament Participation
+Our platform aims to make tournament information, registration details, and participation instructions easy to access.
+
+Our Values
+
+Fair Play
+We encourage honest competition and respect for tournament rules.
+
+Transparency
+We aim to provide clear tournament information, participation requirements, and reward details.
+
+Community
+We value our players and believe that a strong gaming community is built through respect and cooperation.
+
+Continuous Improvement
+We aim to improve our platform and user experience based on feedback and the evolving needs of our gaming community.
+
+Join the Battle
+
+Whether you are a casual gamer or a competitive player, AG BATTLE invites you to explore the world of online gaming tournaments.
+
+Create your account, discover tournaments, connect with fellow gamers, and become part of the AG BATTLE community.
+
+AG BATTLE
+Play Together. Compete Together. Win Together.`;
+
+const LEGACY_SHORT_FAQ_PREFIX = '1. What is AG BATTLE?\nA mobile esports platform where you can join Free Fire';
+const LEGACY_SHORT_PRIVACY_PREFIX = 'Privacy Policy\nApp: AG BATTLE\nSupport Email: support.agbattle@gmail.com';
+
+export const DEFAULT_FAQ_TEXT = `Welcome to the AG BATTLE FAQ section.
+
+Here you can find answers to common questions about our application, account registration, tournaments, payments, rewards, and other services.
+
+General Questions
+
+1. What is AG BATTLE?
+AG BATTLE is an online gaming and esports tournament platform designed for gaming enthusiasts. Our platform aims to provide players with an engaging environment where they can participate in gaming competitions, improve their skills, and compete with other players.
+
+2. Is AG BATTLE an online tournament platform?
+Yes. AG BATTLE provides online gaming tournament-related services through its application. Tournament availability, game mode, match format, and participation requirements may vary depending on the event.
+
+3. How can I start using AG BATTLE?
+Download or open the AG BATTLE application, create your account, and complete the required registration steps. Once your account is ready, you can explore the available tournaments and other features.
+
+Account Questions
+
+4. How can I create an account?
+Open the application and select the Sign Up or Register option. Enter the required information and follow the instructions displayed on your screen.
+
+5. What should I do if I cannot log in?
+Make sure your internet connection is working properly and that you are entering the correct login information.
+If you continue to experience login problems, contact our support team with your User ID and a description of the issue.
+
+6. Can I change my account information?
+Some profile information may be editable from your account settings. If you cannot update a particular detail, please contact support for assistance.
+
+7. What is my AG BATTLE User ID?
+Your AG BATTLE User ID is a unique identification number associated with your account. It may be used by our support team to identify your account and assist you with queries.
+
+Tournament Questions
+
+8. How can I join a tournament?
+Go to the Home section and explore the available tournaments. Select your preferred tournament, read the tournament details and rules carefully, and complete the registration process.
+
+9. Is there an entry fee for tournaments?
+Some tournaments may require an entry fee, while others may be free to participate in. The entry fee, if applicable, will be displayed in the tournament details before registration.
+
+10. How can I register for a duo tournament?
+For duo tournaments, you may be required to provide your teammate's information along with your own details. Make sure both players meet the tournament requirements and submit accurate information during registration.
+
+11. When will I receive the Room ID and Password?
+Room ID and Password details will be shared according to the tournament instructions. Please check the tournament page and official announcements before the match starts.
+
+12. What happens if I miss a tournament?
+If you miss a tournament due to personal reasons, network problems, or late arrival, your participation may be affected according to the tournament rules. Please join the match on time and follow the instructions provided by the organizer.
+
+13. What should I do if I face a technical issue during a match?
+If you experience a technical issue, follow the tournament rules and contact the organizer or support team when possible. Technical issues may not automatically qualify a player for a rematch or refund.
+
+Payment & Wallet Questions
+
+14. How can I add coins to my account?
+If the application supports coin purchases, visit the Wallet or Earn section and follow the available payment instructions. Always use the official payment methods provided inside the application.
+
+15. What should I do if my payment is successful but coins are not credited?
+Please wait for the transaction to be processed. If the coins are still not credited, contact our support team and provide your transaction reference, payment screenshot, and AG BATTLE User ID.
+
+16. What happens if my payment fails?
+If a payment fails, check your bank or payment application for the transaction status. If money was deducted despite a failed transaction, contact support with the transaction details so the issue can be reviewed.
+
+17. Can I get a refund for a tournament entry fee?
+Refund eligibility depends on the tournament's specific rules, cancellation policy, and the circumstances of the request. Please review the tournament details before making a payment.
+
+18. Can I transfer coins to another user?
+Coin transfer availability depends on the features provided by AG BATTLE. If the transfer feature is not available in the application, users should not assume that coins can be transferred between accounts.
+
+Rewards & Results
+
+19. How will I receive my tournament reward?
+Rewards will be distributed according to the tournament's prize details and reward distribution rules. Eligible winners may be required to provide additional information for verification.
+
+20. What should I do if I have not received my reward?
+Please check the tournament announcement and reward distribution timeline. If the expected timeline has passed, contact support with your tournament name, player details, and result information.
+
+21. How are tournament winners selected?
+Winners are determined according to the rules and scoring system specified for the tournament. Players must follow all tournament instructions to remain eligible for rewards.
+
+Fair Play & Security
+
+22. Is cheating allowed?
+No. Cheating, hacking, exploiting bugs, or using unauthorized software is prohibited. Players found violating tournament rules may face disqualification or account restrictions.
+
+23. How can I report a suspicious player?
+Contact the support team and provide relevant information, such as the player's name, tournament details, and available evidence. Reports will be reviewed according to the platform's procedures.
+
+24. Is my account information safe?
+AG BATTLE takes reasonable measures to protect user information. Users should also protect their accounts by keeping passwords and verification codes private.
+
+Account Deletion
+
+25. How can I delete my account?
+Visit the Account section and select Delete Account, if available. Review the deletion information carefully before confirming your request.
+
+26. Can I recover my account after deletion?
+Account recovery may not be possible after permanent deletion. Please make sure you understand the consequences before deleting your account.
+
+Still Need Help?
+
+If your question is not answered here, please visit the Contact Us section and contact our support team.
+We are here to help you enjoy your AG BATTLE experience.
+Thank you for choosing AG BATTLE!`;
+
+export const DEFAULT_PRIVACY_POLICY = `Privacy Policy · AG BATTLE
+
+Last Updated: 2026
+
+AG BATTLE respects the privacy of its users and is committed to handling personal information responsibly.
+
+This Privacy Policy explains what information may be collected when you use the AG BATTLE application, how that information may be used, and what choices may be available to you.
+
+By accessing or using AG BATTLE, you acknowledge that you have read this Privacy Policy.
+
+1. Information We May Collect
+
+Depending on the features you use, AG BATTLE may collect the following categories of information.
+
+Personal Information
+- Name or username
+- Email address
+- Phone number
+- Account identification details
+- Profile information provided by you
+
+Gaming Information
+- In-game name
+- Gaming UID
+- Team name
+- Tournament registration information
+- Match participation details
+- Tournament results
+
+Payment Information
+When you make a payment through the application, transaction-related information may be processed:
+- Transaction reference number
+- Payment status
+- Payment amount
+- Date and time of transaction
+- Related tournament or wallet information
+Payment card details, banking credentials, or other sensitive payment information should be handled by the relevant payment provider where applicable.
+
+Technical Information
+We may collect certain technical information to help operate and maintain the application:
+- Device type
+- Operating system
+- Application version
+- IP address
+- Log information
+- Error reports
+- App performance information
+The information collected depends on the services and technologies used by the application.
+
+2. How We Use Your Information
+
+AG BATTLE may use your information for the following purposes:
+- To create and manage your account
+- To provide access to application features
+- To register users for tournaments
+- To verify tournament participation
+- To process payments and related transactions
+- To distribute eligible tournament rewards
+- To respond to support requests
+- To investigate payment or account-related issues
+- To maintain platform security
+- To prevent fraud, cheating, or misuse
+- To improve application performance
+- To communicate important service updates
+- To comply with applicable legal obligations
+
+3. Tournament Information
+
+When you participate in a tournament, certain information may be required to organize and manage the event. This may include your username, gaming UID, team details, match information, and tournament results. Some tournament information may be visible to other participants or published in tournament announcements, leaderboards, or result pages. Please review the tournament details before submitting your registration.
+
+4. Payment Information
+
+AG BATTLE may use third-party payment services to process transactions. Payment providers may process information according to their own privacy policies and terms. AG BATTLE does not ask users to share their banking password, UPI PIN, or OTP with customer support. Never share confidential payment credentials with anyone.
+
+5. Sharing of Information
+
+AG BATTLE does not sell personal information to advertisers. Information may be shared with service providers when necessary to operate the application, including hosting and infrastructure providers, payment processing services, customer support services, security and fraud prevention services, and application analytics providers. Information may also be disclosed when required by applicable law or when necessary to protect the rights, safety, and security of users or the platform.
+
+6. Data Security
+
+We take reasonable technical and organizational measures to protect user information from unauthorized access, loss, misuse, alteration, or disclosure. However, no electronic storage system or internet transmission method can be guaranteed to be completely secure. Users are responsible for keeping their account credentials confidential.
+
+7. Data Retention
+
+AG BATTLE may retain information for as long as necessary to maintain your account, provide tournament and wallet services, resolve disputes, enforce agreements, and comply with legal obligations.`;
+
+export const DEFAULT_TERMS_CONDITIONS = `Terms & Conditions
+App: AG BATTLE
+Support Email: support.agbattle@gmail.com
+Effective: 2026
+
+By registering for or using AG BATTLE, you agree to these Terms & Conditions and our Privacy Policy. If you do not agree, please discontinue use of the app.
+
+1. Eligibility
+You must provide accurate Free Fire IGN and UID information and be legally permitted to participate in skill-based esports competitions in your jurisdiction. One player may operate only one account.
+
+2. Your Account
+You are responsible for safeguarding your account credentials. Selling, sharing, or transferring accounts is prohibited. Notify support.agbattle@gmail.com immediately if you notice unauthorized activity.
+
+3. Matches & Fair Play
+Match rules, entry fees, and prize pools are displayed prior to joining. Teaming, hacks, macros, scripts, bug exploits, or sharing room credentials publicly will result in immediate disqualification, account ban, and coin forfeiture.
+
+4. 𝐀𝐆 Coins, Wallet & Withdrawals
+𝐀𝐆 Coins collected from tasks, deposits, or match winnings never expire. UPI deposits require valid 10–20 character UTR verification. Only Game Win Coins won in tournaments are eligible for withdrawal (Google Play Redeem Code ₹10–₹100 or UPI ₹1,000–₹5,000 INR); UPI-added and bonus coins are for playing matches only and cannot be withdrawn.`;
+
+export const DEFAULT_WITHDRAW_COIN_RATE = 120;
+export const DEFAULT_UPI_TIERS = '1000:120000,2000:240000,3000:360000,5000:600000';
+export const DEFAULT_REDEEM_TIERS = '10:1200,30:3600,50:6000,100:12000';
+
+export interface WithdrawTierOption {
+  amountRs: number;
+  coins: number;
+}
+
+export function parseWithdrawTierOptions(
+  raw: string | undefined,
+  method: WithdrawalMethod,
+  withdrawCoinRate: number = DEFAULT_WITHDRAW_COIN_RATE
+): WithdrawTierOption[] {
+  const minRs = method === 'google_play' ? 10 : 1000;
+  const maxRs = method === 'google_play' ? 100 : 5000;
+  const rate = Math.max(1, Number(withdrawCoinRate) || DEFAULT_WITHDRAW_COIN_RATE);
+  const fallbackRs = method === 'google_play' ? [10, 30, 50, 100] : [1000, 2000, 3000, 5000];
+
+  const byRs = new Map<number, number>();
+  (raw || '')
+    .split(/[\s,;]+/)
+    .map((token) => token.trim())
+    .filter(Boolean)
+    .forEach((token) => {
+      const [rsRaw, coinsRaw] = token.split(':');
+      const amountRs = Math.floor(Number(rsRaw));
+      if (!Number.isFinite(amountRs) || amountRs < minRs || amountRs > maxRs) return;
+      const parsedCoins = coinsRaw !== undefined ? Math.floor(Number(coinsRaw)) : NaN;
+      const coins =
+        Number.isFinite(parsedCoins) && parsedCoins >= amountRs && parsedCoins <= 10000000
+          ? parsedCoins
+          : Math.max(1, Math.round(amountRs * rate));
+      byRs.set(amountRs, coins);
+    });
+
+  if (byRs.size > 0) {
+    return Array.from(byRs.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([amountRs, coins]) => ({ amountRs, coins }));
+  }
+
+  return fallbackRs.map((amountRs) => ({
+    amountRs,
+    coins: Math.max(1, Math.round(amountRs * rate)),
+  }));
+}
+
+export function parseWithdrawTiers(raw: string | undefined, method: WithdrawalMethod): number[] {
+  return parseWithdrawTierOptions(raw, method).map((t) => t.amountRs);
+}
+
+export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
+  appName: 'AG BATTLE',
+  tagline: 'PLAY · EARN · WIN',
+  accentColor: '#2f7bff',
+  coinRate: 1,
+  withdrawCoinRate: DEFAULT_WITHDRAW_COIN_RATE,
+  minTopup: 10,
+  refUser: 10,
+  refRef: 10,
+  announcement: '',
+  maintenance: false,
+  registration: true,
+  google: true,
+  logoUrl: DEFAULT_LOGO_URL,
+  upiLogoUrl: '',
+  redeemLogoUrl: '',
+  upiWithdrawTiers: DEFAULT_UPI_TIERS,
+  redeemWithdrawTiers: DEFAULT_REDEEM_TIERS,
+  upiPayoutEnabled: true,
+  redeemPayoutEnabled: true,
+  rulesText: DEFAULT_TOURNAMENT_RULES,
+  supportEmail: DEFAULT_SUPPORT_EMAIL,
+  whatsappNumber: 'WhatsApp Official Channel',
+  websiteUrl: 'https://agbattle.app',
+  youtubeUrl: '',
+  whatsappUrl: DEFAULT_WHATSAPP_CHANNEL_URL,
+  instagramUrl: DEFAULT_INSTAGRAM_URL,
+  telegramHandle: DEFAULT_TELEGRAM_HANDLE,
+  telegramUrl: DEFAULT_TELEGRAM_URL,
+  minWithdraw: 1200,
+  contactText: DEFAULT_CONTACT_TEXT,
+  aboutText: DEFAULT_ABOUT_TEXT,
+  faqText: DEFAULT_FAQ_TEXT,
+  privacyText: DEFAULT_PRIVACY_POLICY,
+  termsText: DEFAULT_TERMS_CONDITIONS,
+  promoTitle: 'JOIN AG BATTLE COMMUNITY',
+  promoSubtitle: 'Daily Free Fire custom rooms, live highlights & instant prize updates',
+  playAdsEnabled: true,
+  customPlayAdTitle: '',
+  customPlayAdSubtitle: '',
+  customPlayAdUrl: '',
+  customPlayAdLogoUrl: '',
+  earnEnabled: true,
+  dailyTasksEnabled: true,
+  spinEnabled: true,
+  watchAdsEnabled: true,
+  leaderboardEnabled: true,
+  referralEnabled: true,
+  rulesCardEnabled: true,
+  myContestsEnabled: true,
+  dailyLoginCoins: 5,
+  dailyCheckInCoins: 5,
+  watchAdCoins: 10,
+  watchAdsDailyLimit: 6,
+  watchAdBonusCoins: 30,
+  joinTaskCoins: 10,
+  playTaskCoins: 15,
+  spinsDailyLimit: 3,
+  spinSlicesCsv: '100,50,2x,30,5,20,X,10',
+  adDurationSeconds: 5,
+  maintenanceMessage: 'Scheduled maintenance is in progress. Please check back soon.',
+  promoBannerUrl: '',
+  homeSectionTitle: 'Featured Tournaments',
+  hiddenModesCsv: '',
+  quickTopupPresets: '20,50,100,200,500',
+  withdrawNoticeText:
+    'UPI-added coins, ads coins and other non-winning balances are not eligible for withdrawal. Only Game Win Coins won in tournaments can be withdrawn.',
+};
+
+export function resolvePublicSettings(raw?: Partial<PublicSettings>): PublicSettings {
+  const merged: PublicSettings = {
+    ...DEFAULT_PUBLIC_SETTINGS,
+    ...(raw || {}),
+  };
+  if (!merged.tagline?.trim()) {
+    merged.tagline = DEFAULT_PUBLIC_SETTINGS.tagline;
+  }
+  if (!merged.accentColor?.trim()) {
+    merged.accentColor = DEFAULT_PUBLIC_SETTINGS.accentColor;
+  }
+  if (!merged.whatsappUrl?.trim()) {
+    merged.whatsappUrl = DEFAULT_WHATSAPP_CHANNEL_URL;
+  }
+  if (
+    !merged.instagramUrl?.trim() ||
+    merged.instagramUrl.trim().toLowerCase().includes('agbattle_official')
+  ) {
+    merged.instagramUrl = DEFAULT_INSTAGRAM_URL;
+  }
+  if (!merged.supportEmail?.trim() || merged.supportEmail.trim().toLowerCase() === ADMIN_EMAIL) {
+    merged.supportEmail = DEFAULT_SUPPORT_EMAIL;
+  }
+  if (
+    !merged.telegramHandle?.trim() ||
+    merged.telegramHandle.trim().toLowerCase() === '@agbattle_official'
+  ) {
+    merged.telegramHandle = DEFAULT_TELEGRAM_HANDLE;
+  }
+  if (
+    !merged.telegramUrl?.trim() ||
+    merged.telegramUrl.trim().toLowerCase().includes('agbattle_official')
+  ) {
+    merged.telegramUrl = DEFAULT_TELEGRAM_URL;
+  }
+  if (!merged.withdrawCoinRate || Number(merged.withdrawCoinRate) <= 0) {
+    merged.withdrawCoinRate = DEFAULT_WITHDRAW_COIN_RATE;
+  }
+  if (
+    !merged.upiWithdrawTiers?.trim() ||
+    (raw?.withdrawCoinRate === undefined && merged.upiWithdrawTiers.trim() === '1000,2000,3000,5000')
+  ) {
+    merged.upiWithdrawTiers = DEFAULT_UPI_TIERS;
+  }
+  if (
+    !merged.redeemWithdrawTiers?.trim() ||
+    (raw?.withdrawCoinRate === undefined && merged.redeemWithdrawTiers.trim() === '10,30,50,100')
+  ) {
+    merged.redeemWithdrawTiers = DEFAULT_REDEEM_TIERS;
+  }
+  if (merged.upiPayoutEnabled === undefined) {
+    merged.upiPayoutEnabled = true;
+  }
+  if (merged.redeemPayoutEnabled === undefined) {
+    merged.redeemPayoutEnabled = true;
+  }
+  if (!merged.minWithdraw || (raw?.withdrawCoinRate === undefined && merged.minWithdraw < 1200)) {
+    merged.minWithdraw = 1200;
+  }
+  if (!merged.contactText?.trim()) {
+    merged.contactText = DEFAULT_CONTACT_TEXT;
+  }
+  if (!merged.aboutText?.trim()) {
+    merged.aboutText = DEFAULT_ABOUT_TEXT;
+  }
+  if (!merged.faqText?.trim() || merged.faqText.startsWith(LEGACY_SHORT_FAQ_PREFIX)) {
+    merged.faqText = DEFAULT_FAQ_TEXT;
+  }
+  if (!merged.privacyText?.trim() || merged.privacyText.startsWith(LEGACY_SHORT_PRIVACY_PREFIX)) {
+    merged.privacyText = DEFAULT_PRIVACY_POLICY;
+  }
+  if (!merged.termsText?.trim()) {
+    merged.termsText = DEFAULT_TERMS_CONDITIONS;
+  }
+  if (!merged.rulesText?.trim() || merged.rulesText.startsWith(LEGACY_SHORT_RULES_PREFIX)) {
+    merged.rulesText = DEFAULT_TOURNAMENT_RULES;
+  }
+  if (merged.playAdsEnabled === undefined) merged.playAdsEnabled = true;
+  if (merged.earnEnabled === undefined) merged.earnEnabled = true;
+  if (merged.dailyTasksEnabled === undefined) merged.dailyTasksEnabled = true;
+  if (merged.spinEnabled === undefined) merged.spinEnabled = true;
+  if (merged.watchAdsEnabled === undefined) merged.watchAdsEnabled = true;
+  if (merged.leaderboardEnabled === undefined) merged.leaderboardEnabled = true;
+  if (merged.referralEnabled === undefined) merged.referralEnabled = true;
+  if (merged.rulesCardEnabled === undefined) merged.rulesCardEnabled = true;
+  if (merged.myContestsEnabled === undefined) merged.myContestsEnabled = true;
+
+  merged.dailyLoginCoins = Math.max(0, Math.min(500, Math.floor(Number(merged.dailyLoginCoins ?? 5))));
+  merged.dailyCheckInCoins = Math.max(0, Math.min(500, Math.floor(Number(merged.dailyCheckInCoins ?? 5))));
+  merged.watchAdCoins = Math.max(0, Math.min(500, Math.floor(Number(merged.watchAdCoins ?? 10))));
+  merged.watchAdsDailyLimit = Math.max(1, Math.min(50, Math.floor(Number(merged.watchAdsDailyLimit ?? 6))));
+  merged.watchAdBonusCoins = Math.max(0, Math.min(1000, Math.floor(Number(merged.watchAdBonusCoins ?? 30))));
+  merged.joinTaskCoins = Math.max(0, Math.min(500, Math.floor(Number(merged.joinTaskCoins ?? 10))));
+  merged.playTaskCoins = Math.max(0, Math.min(500, Math.floor(Number(merged.playTaskCoins ?? 15))));
+  merged.spinsDailyLimit = Math.max(1, Math.min(50, Math.floor(Number(merged.spinsDailyLimit ?? 3))));
+  merged.adDurationSeconds = Math.max(3, Math.min(30, Math.floor(Number(merged.adDurationSeconds ?? 5))));
+
+  if (!merged.spinSlicesCsv?.trim()) {
+    merged.spinSlicesCsv = DEFAULT_PUBLIC_SETTINGS.spinSlicesCsv;
+  }
+  if (!merged.maintenanceMessage?.trim()) {
+    merged.maintenanceMessage = DEFAULT_PUBLIC_SETTINGS.maintenanceMessage;
+  }
+  if (!merged.homeSectionTitle?.trim()) {
+    merged.homeSectionTitle = DEFAULT_PUBLIC_SETTINGS.homeSectionTitle;
+  }
+  if (!merged.quickTopupPresets?.trim()) {
+    merged.quickTopupPresets = DEFAULT_PUBLIC_SETTINGS.quickTopupPresets;
+  }
+  if (!merged.withdrawNoticeText?.trim()) {
+    merged.withdrawNoticeText = DEFAULT_PUBLIC_SETTINGS.withdrawNoticeText;
+  }
+  return merged;
+}
+
+export function parseQuickTopupPresets(raw?: string): number[] {
+  const parsed = (raw || '')
+    .split(/[\s,;]+/)
+    .map((s) => Math.floor(Number(s.trim())))
+    .filter((n) => Number.isFinite(n) && n >= 1 && n <= 100000);
+  const unique = Array.from(new Set(parsed)).slice(0, 8);
+  return unique.length > 0 ? unique : [20, 50, 100, 200, 500];
+}
+
+export function parseHiddenModes(raw?: string): Set<string> {
+  return new Set(
+    (raw || '')
+      .split(/[,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+}
+
+export const DEFAULT_PAYMENT_SETTINGS: PaymentSettings = {
+  upi: '8170847192@fam',
+};
+
+export function getTodayKey(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}_${m}_${day}`;
+}
+
+export function isAdminEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === ADMIN_EMAIL;
+}
+
+export async function ensureAdminRecord(user: User): Promise<void> {
+  if (!user.emailVerified || !isAdminEmail(user.email)) return;
+  try {
+    const adminRef = doc(db, 'admins', user.uid);
+    const snap = await getDoc(adminRef);
+    if (!snap.exists()) {
+      await setDoc(adminRef, {
+        email: (user.email || ADMIN_EMAIL).trim().toLowerCase(),
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    console.warn('Could not sync admin grant doc:', err);
+  }
+}
+
+export async function seedInitialAdminData(): Promise<void> {
+  try {
+    const pubRef = doc(db, 'settings', 'public');
+    const pubSnap = await getDoc(pubRef);
+    if (!pubSnap.exists()) {
+      await setDoc(pubRef, {
+        ...DEFAULT_PUBLIC_SETTINGS,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existingPub = pubSnap.data() as Partial<PublicSettings>;
+      const patchPub: Record<string, unknown> = {};
+      if (
+        !existingPub.supportEmail?.trim() ||
+        existingPub.supportEmail.trim().toLowerCase() === ADMIN_EMAIL
+      ) {
+        patchPub.supportEmail = DEFAULT_SUPPORT_EMAIL;
+      }
+      if (
+        !existingPub.telegramHandle?.trim() ||
+        existingPub.telegramHandle.trim().toLowerCase() === '@agbattle_official'
+      ) {
+        patchPub.telegramHandle = DEFAULT_TELEGRAM_HANDLE;
+      }
+      if (
+        !existingPub.telegramUrl?.trim() ||
+        existingPub.telegramUrl.trim().toLowerCase().includes('agbattle_official')
+      ) {
+        patchPub.telegramUrl = DEFAULT_TELEGRAM_URL;
+      }
+      if (
+        !existingPub.instagramUrl?.trim() ||
+        existingPub.instagramUrl.trim().toLowerCase().includes('agbattle_official')
+      ) {
+        patchPub.instagramUrl = DEFAULT_INSTAGRAM_URL;
+      }
+      if (existingPub.withdrawCoinRate === undefined) {
+        patchPub.withdrawCoinRate = DEFAULT_WITHDRAW_COIN_RATE;
+        if (!existingPub.upiWithdrawTiers?.trim() || existingPub.upiWithdrawTiers.trim() === '1000,2000,3000,5000') {
+          patchPub.upiWithdrawTiers = DEFAULT_UPI_TIERS;
+        }
+        if (!existingPub.redeemWithdrawTiers?.trim() || existingPub.redeemWithdrawTiers.trim() === '10,30,50,100') {
+          patchPub.redeemWithdrawTiers = DEFAULT_REDEEM_TIERS;
+        }
+        if (!existingPub.minWithdraw || existingPub.minWithdraw < 1200) {
+          patchPub.minWithdraw = 1200;
+        }
+      }
+      if (Object.keys(patchPub).length > 0) {
+        await updateDoc(pubRef, {
+          ...patchPub,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+
+    const payRef = doc(db, 'settings', 'payment');
+    const paySnap = await getDoc(payRef);
+    if (!paySnap.exists()) {
+      await setDoc(payRef, {
+        ...DEFAULT_PAYMENT_SETTINGS,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const trnSnap = await getDocs(
+      query(collection(db, 'tournaments'), where('status', 'in', ['open', 'ongoing', 'closed', 'done']))
+    );
+    if (trnSnap.empty) {
+      await seedSampleTournaments();
+    }
+
+    const officialRef = doc(db, 'announcements', 'official_rules');
+    const officialSnap = await getDoc(officialRef).catch(() => null);
+    if (!officialSnap || !officialSnap.exists()) {
+      await setDoc(officialRef, {
+        title: DEFAULT_OFFICIAL_ANNOUNCEMENT_TITLE,
+        category: 'ANNOUNCEMENT',
+        body: DEFAULT_OFFICIAL_ANNOUNCEMENT_BODY,
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    } else {
+      const existingBody = (officialSnap.data() as { body?: string })?.body || '';
+      if (existingBody === DEFAULT_TOURNAMENT_RULES || existingBody.includes('PBO ESPORTS')) {
+        await updateDoc(officialRef, {
+          title: DEFAULT_OFFICIAL_ANNOUNCEMENT_TITLE,
+          body: DEFAULT_OFFICIAL_ANNOUNCEMENT_BODY,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'settings');
+  }
+}
+
+export async function seedSampleTournaments(): Promise<void> {
+  const samples: {
+    title: string;
+    mode: TournamentMode;
+    map: string;
+    fee: number;
+    prize: number;
+    perKill: number;
+    matchType: TournamentMatchType;
+    version: TournamentVersion;
+    slots: number;
+    time: string;
+    shortId: string;
+  }[] = [
+    {
+      title: 'Full Map BR Showdown',
+      mode: 'Full Map',
+      map: 'Bermuda',
+      fee: 15,
+      prize: 500,
+      perKill: 10,
+      matchType: 'Duo',
+      version: 'TPP',
+      slots: 48,
+      time: 'Today 8:00 PM',
+      shortId: '#5589',
+    },
+    {
+      title: 'Clash Squad 4v4 Rush',
+      mode: 'Clash Squad',
+      map: 'Bermuda',
+      fee: 20,
+      prize: 300,
+      perKill: 5,
+      matchType: 'Squad',
+      version: 'TPP',
+      slots: 12,
+      time: 'Today 9:00 PM',
+      shortId: '#5590',
+    },
+    {
+      title: 'Free Match Practice Arena',
+      mode: 'Free Match',
+      map: 'Purgatory',
+      fee: 0,
+      prize: 100,
+      perKill: 5,
+      matchType: 'Solo',
+      version: 'TPP',
+      slots: 48,
+      time: 'Today 10:00 PM',
+      shortId: '#5591',
+    },
+  ];
+
+  try {
+    const batch = writeBatch(db);
+    samples.forEach((s) => {
+      const ref = doc(collection(db, 'tournaments'));
+      batch.set(ref, {
+        ...s,
+        filledSlots: 0,
+        banner: '',
+        rules: 'Ryden & Double Vector Ban · No Teaming · No Hackers',
+        status: 'open',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'tournaments');
+  }
+}
+
+export interface PendingRegistrationMeta {
+  name: string;
+  firstName: string;
+  lastName: string;
+  mobile: string;
+  ign: string;
+  ffuid: string;
+  refCode?: string;
+}
+
+const pendingRegKey = (uid: string) => `ag_pending_reg_${uid}`;
+
+export function formatAuthError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  switch (code) {
+    case 'auth/operation-not-allowed':
+      return 'This sign-in method is not enabled in Firebase Console yet. Enable it under Authentication > Sign-in method, or use Continue with Google.';
+    case 'auth/invalid-oauth-provider':
+    case 'auth/invalid-provider-id':
+      return 'Discord OIDC provider (oidc.discord) is not configured in Firebase Console yet. Enable OpenID Connect with provider ID oidc.discord in Firebase Authentication.';
+    case 'auth/popup-blocked':
+      return 'Sign-in popup was blocked by your browser. Allow popups for this site and try again.';
+    case 'auth/cancelled-popup-request':
+      return 'A sign-in popup is already open. Complete or close it and try again.';
+    case 'auth/unauthorized-domain':
+      return 'This preview domain is not in Firebase Console > Authentication > Settings > Authorized domains.';
+    case 'auth/network-request-failed':
+      return 'Network error during sign-in. Check your connection and try again.';
+    case 'auth/email-already-in-use':
+      return 'This email is already registered. Please sign in instead.';
+    case 'auth/invalid-email':
+      return 'Please enter a valid email address.';
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Invalid email or password.';
+    case 'auth/weak-password':
+      return 'Password must be at least 6 characters.';
+    case 'auth/requires-recent-login':
+      return 'For security, please log out and sign back in before completing this action.';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using a different sign-in provider.';
+    case 'auth/popup-closed-by-user':
+      return 'Sign-in window was closed before completing.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a moment and try again.';
+    default:
+      return err instanceof Error ? err.message : 'Authentication failed.';
+  }
+}
+
+export async function validatePromoCode(rawCode: string): Promise<'valid' | 'invalid'> {
+  const code = rawCode.trim().toUpperCase();
+  if (!/^[A-Z0-9]{4,16}$/.test(code)) return 'invalid';
+  try {
+    const snap = await getDoc(doc(db, 'referralCodes', code));
+    return snap.exists() ? 'valid' : 'invalid';
+  } catch {
+    return 'invalid';
+  }
+}
+
+export async function registerPlayerWithEmail(
+  input: {
+    firstName: string;
+    lastName: string;
+    mobile: string;
+    ign?: string;
+    ffuid?: string;
+    email: string;
+    password: string;
+    refCode?: string;
+  },
+  registrationOpen: boolean
+): Promise<User> {
+  if (!registrationOpen) {
+    throw new Error('New player registrations are currently closed.');
+  }
+  const cleanFirst = input.firstName.trim().slice(0, 40);
+  const cleanLast = input.lastName.trim().slice(0, 40);
+  const fullName = `${cleanFirst} ${cleanLast}`.trim().slice(0, 80) || 'Player';
+  const cleanIgn = (input.ign || cleanFirst || fullName).trim().slice(0, 60);
+  const cleanFfuid = (input.ffuid || '').trim().slice(0, 20);
+  const cleanMobile = input.mobile.trim().slice(0, 20);
+  const cleanRef = (input.refCode || '').trim().toUpperCase();
+
+  const cred = await createUserWithEmailAndPassword(auth, input.email.trim(), input.password);
+  await updateProfile(cred.user, { displayName: fullName });
+  try {
+    localStorage.setItem(
+      pendingRegKey(cred.user.uid),
+      JSON.stringify({
+        name: fullName,
+        firstName: cleanFirst,
+        lastName: cleanLast,
+        mobile: cleanMobile,
+        ign: cleanIgn,
+        ffuid: cleanFfuid,
+        refCode: cleanRef,
+      } satisfies PendingRegistrationMeta)
+    );
+  } catch {
+    // Ignore storage issues
+  }
+  await sendEmailVerification(cred.user).catch(() => {});
+  return cred.user;
+}
+
+export async function loginPlayerWithEmail(email: string, password: string): Promise<User> {
+  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return cred.user;
+}
+
+export async function sendResetPassword(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
+const inFlightProfileEnsures = new Map<string, Promise<UserProfile | null>>();
+
+export function ensureUserProfile(
+  fbUser: User,
+  registrationOpen: boolean,
+  refUserBonus = 10,
+  refOwnerBonus = 10
+): Promise<UserProfile | null> {
+  const existingCall = inFlightProfileEnsures.get(fbUser.uid);
+  if (existingCall) {
+    return existingCall;
+  }
+
+  const run = ensureUserProfileInternal(fbUser, registrationOpen, refUserBonus, refOwnerBonus).finally(
+    () => {
+      inFlightProfileEnsures.delete(fbUser.uid);
+    }
+  );
+  inFlightProfileEnsures.set(fbUser.uid, run);
+  return run;
+}
+
+async function ensureUserProfileInternal(
+  fbUser: User,
+  registrationOpen: boolean,
+  refUserBonus = 10,
+  refOwnerBonus = 10
+): Promise<UserProfile | null> {
+  const userPath = `users/${fbUser.uid}`;
+  const userRef = doc(db, 'users', fbUser.uid);
+  const lbRef = doc(db, 'leaderboard', fbUser.uid);
+
+  await fbUser.getIdToken().catch(() => {});
+
+  let snap;
+  try {
+    snap = await getDoc(userRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, userPath);
+  }
+
+  if (snap.exists()) {
+    const existing = snap.data() as Partial<UserProfile>;
+    const repairPayload = buildUserRepairPayload(existing, fbUser);
+    if (repairPayload) {
+      await updateDoc(userRef, {
+        ...repairPayload,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      if (typeof repairPayload.refCode === 'string' && repairPayload.refCode) {
+        await setDoc(doc(db, 'referralCodes', repairPayload.refCode), {
+          code: repairPayload.refCode,
+          ownerUid: fbUser.uid,
+          ownerIgn: String(repairPayload.ign || existing.ign || 'Player').slice(0, 60),
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+    const lbSnap = await getDoc(lbRef).catch(() => null);
+    if (lbSnap && !lbSnap.exists()) {
+      await setDoc(lbRef, {
+        uid: existing.uid || fbUser.uid,
+        ign: existing.ign || 'Player',
+        matchesPlayed: 0,
+        totalKills: 0,
+        rewardsEarned: 0,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+    return {
+      ...existing,
+      ...(repairPayload || {}),
+    } as UserProfile;
+  }
+
+  if (!registrationOpen && !isAdminEmail(fbUser.email)) {
+    return null;
+  }
+
+  let pending: PendingRegistrationMeta | null = null;
+  try {
+    const raw = localStorage.getItem(pendingRegKey(fbUser.uid));
+    if (raw) {
+      pending = JSON.parse(raw) as PendingRegistrationMeta;
+      localStorage.removeItem(pendingRegKey(fbUser.uid));
+    }
+  } catch {
+    pending = null;
+  }
+
+  const fallbackName = (fbUser.displayName || fbUser.email?.split('@')[0] || 'Player').trim().slice(0, 80) || 'Player';
+  const nameParts = fallbackName.split(/\s+/);
+  const firstName = (pending?.firstName || nameParts[0] || 'Player').trim().slice(0, 40) || 'Player';
+  const lastName = (pending?.lastName || nameParts.slice(1).join(' ') || '').trim().slice(0, 40);
+  const displayName = (pending?.name || `${firstName} ${lastName}`.trim() || 'Player').trim().slice(0, 80) || 'Player';
+  const ign = (pending?.ign || firstName || displayName || 'Player').trim().slice(0, 60) || 'Player';
+  const ffuid = (pending?.ffuid || '').trim().slice(0, 20);
+  const mobile = (pending?.mobile || '').trim().slice(0, 20);
+  const refCode = makeRefCode();
+  const userEmail = (fbUser.email || '').trim().slice(0, 120) || `${fbUser.uid}@player.agbattle`;
+
+  const newProfile: Omit<UserProfile, 'createdAt' | 'updatedAt'> = {
+    uid: fbUser.uid,
+    name: displayName,
+    firstName,
+    lastName,
+    mobile,
+    ign,
+    ffuid,
+    email: userEmail,
+    coins: 0,
+    winningCoins: 0,
+    banned: false,
+    refCode,
+    refBy: '',
+    lastRefClaimId: '',
+    matchesPlayed: 0,
+    totalKills: 0,
+    rewardsEarned: 0,
+    importanceNotice: true,
+    dailyStreak: 0,
+    spinsUsedToday: 0,
+    adsWatchedToday: 0,
+    watchCoins: 0,
+  };
+
+  try {
+    await setDoc(userRef, {
+      ...newProfile,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    const afterSnap = await getDoc(userRef).catch(() => null);
+    if (afterSnap && afterSnap.exists()) {
+      return afterSnap.data() as UserProfile;
+    }
+    handleFirestoreError(error, OperationType.CREATE, userPath);
+  }
+
+  await setDoc(doc(db, 'referralCodes', refCode), {
+    code: refCode,
+    ownerUid: fbUser.uid,
+    ownerIgn: newProfile.ign,
+    createdAt: serverTimestamp(),
+  }).catch(() => {});
+
+  const existingLbSnap = await getDoc(lbRef).catch(() => null);
+  if (!existingLbSnap || !existingLbSnap.exists()) {
+    await setDoc(lbRef, {
+      uid: fbUser.uid,
+      ign: newProfile.ign,
+      matchesPlayed: 0,
+      totalKills: 0,
+      rewardsEarned: 0,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+
+  if (pending?.refCode) {
+    try {
+      const res = await applyReferralCode(
+        newProfile as UserProfile,
+        pending.refCode,
+        refUserBonus,
+        refOwnerBonus
+      );
+      if (res === 'ok') {
+        return {
+          ...(newProfile as UserProfile),
+          refBy: pending.refCode,
+          coins: refUserBonus,
+        };
+      }
+    } catch {
+      // Never block app entry if optional registration referral fails
+    }
+  }
+
+  return newProfile as UserProfile;
+}
+
+export async function updateFullUserProfile(
+  uid: string,
+  payload: {
+    firstName: string;
+    lastName: string;
+    mobile: string;
+    ign: string;
+    ffuid: string;
+  }
+): Promise<void> {
+  const path = `users/${uid}`;
+  const cleanFirst = payload.firstName.trim().slice(0, 40);
+  const cleanLast = payload.lastName.trim().slice(0, 40);
+  const fullName = (`${cleanFirst} ${cleanLast}`.trim() || payload.ign.trim() || 'Player').slice(0, 80);
+  const cleanIgn = payload.ign.trim().slice(0, 60);
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      name: fullName,
+      firstName: cleanFirst,
+      lastName: cleanLast,
+      mobile: payload.mobile.trim().slice(0, 20),
+      ign: cleanIgn,
+      ffuid: payload.ffuid.trim().slice(0, 20),
+      updatedAt: serverTimestamp(),
+    });
+    await updateDoc(doc(db, 'leaderboard', uid), {
+      ign: cleanIgn,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateImportanceNotice(uid: string, enabled: boolean): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      importanceNotice: enabled,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function changePlayerPassword(
+  user: User,
+  currentPassword: string,
+  newPassword: string
+): Promise<void> {
+  if (!user.email) {
+    throw new Error('Account has no email associated.');
+  }
+  const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
+  if (!hasPasswordProvider) {
+    throw new Error('Your account uses Google/Facebook/Discord login and does not use a password.');
+  }
+  const credential = EmailAuthProvider.credential(user.email, currentPassword);
+  await reauthenticateWithCredential(user, credential);
+  await updatePassword(user, newPassword);
+}
+
+export async function deleteMyPlayerAccount(user: User): Promise<void> {
+  const uid = user.uid;
+  await deleteDoc(doc(db, 'leaderboard', uid)).catch(() => {});
+  await deleteDoc(doc(db, 'users', uid)).catch(() => {});
+  await deleteUser(user);
+}
+
+export async function applyReferralCode(
+  user: UserProfile,
+  rawCode: string,
+  refUserBonus: number,
+  refOwnerBonus: number
+): Promise<'ok' | 'invalid' | 'used' | 'self'> {
+  const code = rawCode.trim().toUpperCase();
+  if (!code || !/^[A-Z0-9]{4,16}$/.test(code)) return 'invalid';
+  if (user.refBy) return 'used';
+  if (code === user.refCode) return 'self';
+
+  try {
+    const codeSnap = await getDoc(doc(db, 'referralCodes', code));
+    if (!codeSnap.exists()) return 'invalid';
+    const data = codeSnap.data() as { ownerUid: string; code: string };
+    if (data.ownerUid === user.uid) return 'self';
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', user.uid), {
+      refBy: code,
+      coins: user.coins + refUserBonus,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'referralClaims', user.uid), {
+      claimerUid: user.uid,
+      ownerUid: data.ownerUid,
+      code,
+      referrerBonus: refOwnerBonus,
+      claimedByReferrer: false,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return 'ok';
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `referralCodes/${code}`);
+  }
+}
+
+export async function claimReferralBonus(
+  user: UserProfile,
+  claim: ReferralClaim,
+  refOwnerBonus: number
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'referralClaims', claim.id), {
+      claimedByReferrer: true,
+    });
+    batch.update(doc(db, 'users', user.uid), {
+      coins: user.coins + refOwnerBonus,
+      lastRefClaimId: claim.id,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `referralClaims/${claim.id}`);
+  }
+}
+
+/* ==================== DAILY TASKS / SPIN & WIN / WATCH & EARN ==================== */
+
+function buildUserRepairPayload(
+  existing: Partial<UserProfile>,
+  fbUser: User | null
+): Record<string, unknown> | null {
+  const repair: Record<string, unknown> = {};
+  const uid = fbUser?.uid || existing.uid || '';
+  const fallbackName = (
+    (typeof existing.name === 'string' ? existing.name : '') ||
+    fbUser?.displayName ||
+    fbUser?.email?.split('@')[0] ||
+    'Player'
+  )
+    .trim()
+    .slice(0, 80) || 'Player';
+  const validRefCode =
+    typeof existing.refCode === 'string' && /^[A-Z0-9]{4,16}$/.test(existing.refCode);
+
+  if ((!existing.uid || existing.uid !== uid) && uid) repair.uid = uid;
+  if (typeof existing.name !== 'string' || !existing.name.trim() || existing.name.length > 80) {
+    repair.name = fallbackName;
+  }
+  if (typeof existing.ign !== 'string' || !existing.ign.trim() || existing.ign.length > 60) {
+    repair.ign = fallbackName.slice(0, 60) || 'Player';
+  }
+  if (typeof existing.ffuid !== 'string' || existing.ffuid.length > 20) {
+    repair.ffuid = typeof existing.ffuid === 'string' ? existing.ffuid.slice(0, 20) : '';
+  }
+  if (
+    typeof existing.email !== 'string' ||
+    existing.email.trim().length < 3 ||
+    existing.email.length > 120
+  ) {
+    repair.email =
+      (fbUser?.email || '').trim().slice(0, 120) || `${uid}@player.agbattle`;
+  }
+  if (
+    typeof existing.coins !== 'number' ||
+    !Number.isFinite(existing.coins) ||
+    existing.coins < 0 ||
+    existing.coins > 10000000
+  ) {
+    repair.coins = 0;
+  }
+  if (
+    'winningCoins' in existing &&
+    (typeof existing.winningCoins !== 'number' ||
+      !Number.isFinite(existing.winningCoins) ||
+      existing.winningCoins < 0 ||
+      existing.winningCoins > 10000000)
+  ) {
+    repair.winningCoins = 0;
+  }
+  if (typeof existing.banned !== 'boolean') repair.banned = false;
+  if (!validRefCode) repair.refCode = makeRefCode();
+  if ('refBy' in existing && (typeof existing.refBy !== 'string' || existing.refBy.length > 128)) {
+    repair.refBy = '';
+  }
+  if (
+    'lastRefClaimId' in existing &&
+    (typeof existing.lastRefClaimId !== 'string' || existing.lastRefClaimId.length > 128)
+  ) {
+    repair.lastRefClaimId = '';
+  }
+  if (
+    'createdAt' in existing &&
+    existing.createdAt !== undefined &&
+    !(existing.createdAt instanceof Timestamp)
+  ) {
+    repair.createdAt = serverTimestamp();
+  }
+
+  const optionalStringLimits: Array<[keyof UserProfile, number]> = [
+    ['firstName', 40],
+    ['lastName', 40],
+    ['mobile', 20],
+    ['lastDailyLoginDate', 16],
+    ['lastCheckInDate', 16],
+    ['lastSpinDate', 16],
+    ['lastAdDate', 16],
+    ['adsBonusClaimDate', 16],
+    ['joinTaskClaimDate', 16],
+    ['playTaskClaimDate', 16],
+    ['lastRewardLogId', 128],
+    ['lastWithdrawalId', 128],
+  ];
+  for (const [key, maxLen] of optionalStringLimits) {
+    if (key in existing) {
+      const val = existing[key];
+      if (typeof val !== 'string' || val.length > maxLen) {
+        repair[key] = typeof val === 'string' ? val.slice(0, maxLen) : '';
+      }
+    }
+  }
+
+  const optionalNumberLimits: Array<[keyof UserProfile, number]> = [
+    ['matchesPlayed', 100000],
+    ['totalKills', 1000000],
+    ['rewardsEarned', 10000000],
+    ['dailyStreak', 365],
+    ['spinsUsedToday', 50],
+    ['adsWatchedToday', 100],
+    ['watchCoins', 1000000],
+    ['watchCoinsExpiresMs', 9999999999999],
+  ];
+  for (const [key, maxVal] of optionalNumberLimits) {
+    if (key in existing) {
+      const val = existing[key];
+      if (typeof val !== 'number' || !Number.isFinite(val) || val < 0 || val > maxVal) {
+        repair[key] = 0;
+      }
+    }
+  }
+
+  if ('importanceNotice' in existing && typeof existing.importanceNotice !== 'boolean') {
+    repair.importanceNotice = true;
+  }
+  if ('spinDoubleActive' in existing && typeof existing.spinDoubleActive !== 'boolean') {
+    repair.spinDoubleActive = false;
+  }
+
+  return Object.keys(repair).length > 0 ? repair : null;
+}
+
+async function repairUserProfileIfNeeded(uid: string): Promise<boolean> {
+  const userRef = doc(db, 'users', uid);
+  const snap = await getDoc(userRef).catch(() => null);
+  if (!snap || !snap.exists()) return false;
+  const existing = snap.data() as Partial<UserProfile>;
+  const repair = buildUserRepairPayload(existing, auth.currentUser);
+  if (!repair) return false;
+  await updateDoc(userRef, {
+    ...repair,
+    updatedAt: serverTimestamp(),
+  });
+  if (typeof repair.refCode === 'string' && repair.refCode) {
+    await setDoc(doc(db, 'referralCodes', repair.refCode), {
+      code: repair.refCode,
+      ownerUid: uid,
+      ownerIgn: String(repair.ign || existing.ign || 'Player').slice(0, 60),
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+  return true;
+}
+
+async function runRewardClaimTransaction(params: {
+  uid: string;
+  logId: string;
+  type: RewardLogType;
+  amount: number;
+  label: string;
+  dayKey: string;
+  buildUserUpdates: (current: UserProfile) => Record<string, unknown>;
+}): Promise<{ nextTotalRewards: number; playerIgn: string; playerMatches: number; playerKills: number }> {
+  const { uid, logId, type, amount, label, dayKey, buildUserUpdates } = params;
+  const activeUid = auth.currentUser?.uid || uid;
+  let nextTotalRewards = amount;
+  let playerIgn = 'Player';
+  let playerMatches = 0;
+  let playerKills = 0;
+
+  await runTransaction(db, async (tx) => {
+    const userRef = doc(db, 'users', activeUid);
+    const logRef = doc(db, 'users', activeUid, 'rewardLogs', logId);
+    const [userSnap, logSnap] = await Promise.all([tx.get(userRef), tx.get(logRef)]);
+
+    if (!userSnap.exists()) throw new Error('Player profile not found.');
+    if (logSnap.exists()) throw new Error('Already claimed today.');
+
+    const uData = userSnap.data() as UserProfile;
+    if (uData.banned) throw new Error('Your account is banned.');
+
+    const extraUpdates = buildUserUpdates(uData);
+    const currentCoins = Math.max(0, Math.floor(Number(uData.coins) || 0));
+    const currentRewards = Math.max(0, Math.floor(Number(uData.rewardsEarned) || 0));
+    nextTotalRewards = currentRewards + amount;
+    playerIgn = (uData.ign || uData.name || 'Player').trim().slice(0, 60) || 'Player';
+    playerMatches = Math.max(0, Math.floor(Number(uData.matchesPlayed) || 0));
+    playerKills = Math.max(0, Math.floor(Number(uData.totalKills) || 0));
+
+    tx.set(logRef, {
+      userId: activeUid,
+      type,
+      amount,
+      label,
+      dayKey,
+      createdAt: serverTimestamp(),
+    });
+
+    tx.update(userRef, {
+      coins: currentCoins + amount,
+      rewardsEarned: nextTotalRewards,
+      lastRewardLogId: logId,
+      ...extraUpdates,
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  return { nextTotalRewards, playerIgn, playerMatches, playerKills };
+}
+
+async function executeDailyRewardClaim(params: {
+  uid: string;
+  logId: string;
+  type: RewardLogType;
+  amount: number;
+  label: string;
+  dayKey: string;
+  buildUserUpdates: (current: UserProfile) => Record<string, unknown>;
+}): Promise<number> {
+  const activeUid = auth.currentUser?.uid || params.uid;
+  const resolvedParams = { ...params, uid: activeUid };
+  const { logId, amount } = resolvedParams;
+  const path = `users/${activeUid}/rewardLogs/${logId}`;
+  try {
+    await auth.currentUser?.getIdToken().catch(() => {});
+
+    let result: {
+      nextTotalRewards: number;
+      playerIgn: string;
+      playerMatches: number;
+      playerKills: number;
+    };
+
+    try {
+      result = await runRewardClaimTransaction(resolvedParams);
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      if (msg.toLowerCase().includes('permission')) {
+        const repaired = await repairUserProfileIfNeeded(activeUid).catch(() => false);
+        if (repaired) {
+          result = await runRewardClaimTransaction(resolvedParams);
+        } else {
+          throw firstErr;
+        }
+      } else {
+        throw firstErr;
+      }
+    }
+
+    const { nextTotalRewards, playerIgn, playerMatches, playerKills } = result;
+
+    // Non-blocking leaderboard sync so reward claims never abort on secondary leaderboard doc
+    void (async () => {
+      try {
+        const lbRef = doc(db, 'leaderboard', activeUid);
+        const lbSnap = await getDoc(lbRef);
+        if (lbSnap.exists()) {
+          const curLbRewards = Number(lbSnap.data().rewardsEarned) || 0;
+          await updateDoc(lbRef, {
+            rewardsEarned: curLbRewards + amount,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(lbRef, {
+            uid: activeUid,
+            ign: playerIgn,
+            matchesPlayed: 0,
+            totalKills: 0,
+            rewardsEarned: 0,
+            updatedAt: serverTimestamp(),
+          });
+          if (amount > 0 || playerMatches > 0 || playerKills > 0) {
+            await updateDoc(lbRef, {
+              rewardsEarned: Math.min(2000, nextTotalRewards),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+        }
+      } catch {
+        // Ignore non-fatal leaderboard sync failure
+      }
+    })();
+
+    return amount;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Already claimed') ||
+        error.message.includes('Player profile not found') ||
+        error.message.includes('account is banned'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function claimDailyLoginReward(
+  uid: string,
+  currentStreak: number,
+  rewardCoins = 5
+): Promise<number> {
+  const dayKey = getTodayKey();
+  const safeStreak = Math.max(0, Math.min(365, Number(currentStreak) || 0));
+  const nextStreak = safeStreak >= 7 ? 1 : safeStreak + 1;
+  const amount = Math.max(0, Math.min(500, Math.floor(Number(rewardCoins) || 0)));
+  return executeDailyRewardClaim({
+    uid,
+    logId: `daily_login_${dayKey}`,
+    type: 'daily_login',
+    amount,
+    label: `Daily Login Streak (Day ${nextStreak})`,
+    dayKey,
+    buildUserUpdates: () => ({
+      dailyStreak: nextStreak,
+      lastDailyLoginDate: dayKey,
+    }),
+  });
+}
+
+export async function claimDailyCheckInReward(uid: string, rewardCoins = 5): Promise<number> {
+  const dayKey = getTodayKey();
+  const amount = Math.max(0, Math.min(500, Math.floor(Number(rewardCoins) || 0)));
+  return executeDailyRewardClaim({
+    uid,
+    logId: `daily_checkin_${dayKey}`,
+    type: 'daily_checkin',
+    amount,
+    label: 'Daily Check-in Task',
+    dayKey,
+    buildUserUpdates: () => ({
+      lastCheckInDate: dayKey,
+    }),
+  });
+}
+
+export async function claimWatchAdReward(
+  uid: string,
+  currentAdsToday: number,
+  rewardCoins = 10,
+  dailyLimit = 6
+): Promise<number> {
+  const dayKey = getTodayKey();
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(dailyLimit) || 6)));
+  const slot = currentAdsToday + 1;
+  if (slot > safeLimit) {
+    throw new Error(`Daily limit of ${safeLimit} ads reached. Come back tomorrow!`);
+  }
+  const amount = Math.max(0, Math.min(500, Math.floor(Number(rewardCoins) || 0)));
+  return executeDailyRewardClaim({
+    uid,
+    logId: `watch_ad_${dayKey}_${slot}`,
+    type: 'watch_ad',
+    amount,
+    label: `Watched Ad #${slot}`,
+    dayKey,
+    buildUserUpdates: (uData) => ({
+      adsWatchedToday: slot,
+      lastAdDate: dayKey,
+      watchCoins: (Number(uData.watchCoins) || 0) + amount,
+      watchCoinsExpiresMs: 0,
+    }),
+  });
+}
+
+export async function claimWatchAdsBonusTask(
+  uid: string,
+  adsToday: number,
+  bonusCoins = 30,
+  requiredAds = 6
+): Promise<number> {
+  const safeReq = Math.max(1, Math.min(50, Math.floor(Number(requiredAds) || 6)));
+  const amount = Math.max(0, Math.min(1000, Math.floor(Number(bonusCoins) || 0)));
+  if (adsToday < safeReq) {
+    throw new Error(`Watch ${safeReq - adsToday} more ads to unlock this +${amount} bonus.`);
+  }
+  const dayKey = getTodayKey();
+  return executeDailyRewardClaim({
+    uid,
+    logId: `watch_ad_bonus_${dayKey}`,
+    type: 'watch_ad_bonus',
+    amount,
+    label: `Watch ${safeReq} Video Ads Task Bonus`,
+    dayKey,
+    buildUserUpdates: () => ({
+      adsBonusClaimDate: dayKey,
+    }),
+  });
+}
+
+export async function claimJoinMatchTask(uid: string, rewardCoins = 10): Promise<number> {
+  const dayKey = getTodayKey();
+  const amount = Math.max(0, Math.min(500, Math.floor(Number(rewardCoins) || 0)));
+  return executeDailyRewardClaim({
+    uid,
+    logId: `join_task_${dayKey}`,
+    type: 'join_task',
+    amount,
+    label: 'Join a Match Daily Bonus',
+    dayKey,
+    buildUserUpdates: () => ({
+      joinTaskClaimDate: dayKey,
+    }),
+  });
+}
+
+export async function claimPlayGameTask(uid: string, rewardCoins = 15): Promise<number> {
+  const dayKey = getTodayKey();
+  const amount = Math.max(0, Math.min(500, Math.floor(Number(rewardCoins) || 0)));
+  return executeDailyRewardClaim({
+    uid,
+    logId: `play_task_${dayKey}`,
+    type: 'play_task',
+    amount,
+    label: 'Play a Game Daily Bonus',
+    dayKey,
+    buildUserUpdates: () => ({
+      playTaskClaimDate: dayKey,
+    }),
+  });
+}
+
+export interface SpinOutcome {
+  sliceIndex: number;
+  label: string;
+  baseCoins: number;
+  awardedCoins: number;
+  activatedDouble: boolean;
+}
+
+export interface SpinSliceConfig {
+  label: string;
+  coins: number;
+  isDouble?: boolean;
+  color: string;
+}
+
+export const SPIN_SLICES: SpinSliceConfig[] = [
+  { label: '100', coins: 100, color: '#f5b727' },
+  { label: '50', coins: 50, color: '#1b2768' },
+  { label: '2x', coins: 0, isDouble: true, color: '#6b38fb' },
+  { label: '30', coins: 30, color: '#1b2768' },
+  { label: '5', coins: 5, color: '#6b38fb' },
+  { label: '20', coins: 20, color: '#1b2768' },
+  { label: 'X', coins: 0, color: '#6b38fb' },
+  { label: '10', coins: 10, color: '#1b2768' },
+];
+
+export function parseSpinSlices(csv?: string): SpinSliceConfig[] {
+  const rawTokens = (csv || '')
+    .split(/[,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (rawTokens.length !== 8) {
+    return SPIN_SLICES;
+  }
+
+  const colors = ['#f5b727', '#1b2768', '#6b38fb', '#1b2768', '#6b38fb', '#1b2768', '#6b38fb', '#1b2768'];
+  const parsed: SpinSliceConfig[] = [];
+
+  for (let i = 0; i < 8; i += 1) {
+    const token = rawTokens[i];
+    const upper = token.toUpperCase();
+    if (upper === '2X') {
+      parsed.push({ label: '2x', coins: 0, isDouble: true, color: colors[i] });
+    } else if (upper === 'X' || upper === '0') {
+      parsed.push({ label: 'X', coins: 0, color: colors[i] });
+    } else {
+      const val = Math.floor(Number(token));
+      if (!Number.isFinite(val) || val < 0 || val > 1000) {
+        return SPIN_SLICES;
+      }
+      parsed.push({
+        label: val === 0 ? 'X' : String(val),
+        coins: val,
+        color: colors[i],
+      });
+    }
+  }
+
+  return parsed;
+}
+
+export async function performSpinAndWin(
+  user: UserProfile,
+  spinsUsedToday: number,
+  spinsDailyLimit = 3,
+  spinSlicesCsv?: string
+): Promise<SpinOutcome> {
+  const dayKey = getTodayKey();
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(spinsDailyLimit) || 3)));
+  const nextSpinNumber = spinsUsedToday + 1;
+  if (nextSpinNumber > safeLimit) {
+    throw new Error('No free spins left today. Come back tomorrow!');
+  }
+
+  const slices = parseSpinSlices(spinSlicesCsv);
+  const weights = slices.map((s) => {
+    if (s.isDouble) return 8;
+    if (s.coins === 0) return 15;
+    if (s.coins >= 100) return 2;
+    if (s.coins >= 50) return 5;
+    if (s.coins >= 30) return 12;
+    if (s.coins >= 20) return 16;
+    if (s.coins >= 10) return 18;
+    return 24;
+  });
+  const totalW = weights.reduce((a, b) => a + b, 0);
+  let r = Math.random() * totalW;
+  let sliceIndex = weights.length - 1;
+  for (let i = 0; i < weights.length; i += 1) {
+    r -= weights[i];
+    if (r <= 0) {
+      sliceIndex = i;
+      break;
+    }
+  }
+
+  const chosen = slices[sliceIndex];
+  const doubleActive = Boolean(user.spinDoubleActive);
+  const awardedCoins = chosen.isDouble
+    ? 0
+    : Math.min(2000, chosen.coins * (doubleActive ? 2 : 1));
+  const nextDouble = chosen.isDouble ? true : false;
+
+  await executeDailyRewardClaim({
+    uid: user.uid,
+    logId: `spin_${dayKey}_${nextSpinNumber}`,
+    type: 'spin_win',
+    amount: awardedCoins,
+    label: chosen.isDouble
+      ? 'Spin & Win · 2x Next Reward'
+      : awardedCoins > 0
+      ? `Spin & Win · +${awardedCoins} Coins`
+      : 'Spin & Win · Better luck next time',
+    dayKey,
+    buildUserUpdates: () => ({
+      spinsUsedToday: nextSpinNumber,
+      lastSpinDate: dayKey,
+      spinDoubleActive: nextDouble,
+    }),
+  });
+
+  return {
+    sliceIndex,
+    label: chosen.label,
+    baseCoins: chosen.coins,
+    awardedCoins,
+    activatedDouble: Boolean(chosen.isDouble),
+  };
+}
+
+/* ==================== TOURNAMENTS & PAYMENTS ==================== */
+
+export async function joinTournamentSlot(
+  user: UserProfile,
+  tournament: Tournament,
+  slotNumber: number
+): Promise<void> {
+  const path = `tournaments/${tournament.id}/slots/${slotNumber}`;
+  try {
+    await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', user.uid);
+      const trnRef = doc(db, 'tournaments', tournament.id);
+      const slotRef = doc(db, 'tournaments', tournament.id, 'slots', String(slotNumber));
+      const regRef = doc(db, 'tournaments', tournament.id, 'registrations', user.uid);
+
+      const [userSnap, trnSnap, slotSnap, regSnap] = await Promise.all([
+        tx.get(userRef),
+        tx.get(trnRef),
+        tx.get(slotRef),
+        tx.get(regRef),
+      ]);
+
+      if (!userSnap.exists()) throw new Error('Player profile not found.');
+      if (!trnSnap.exists()) throw new Error('Tournament not found.');
+      const uData = userSnap.data() as UserProfile;
+      const tData = trnSnap.data() as Tournament;
+
+      if (uData.banned) throw new Error('Your account is banned.');
+      if (!/^\d{6,14}$/.test(uData.ffuid)) throw new Error('Add a valid Free Fire UID in Profile first.');
+      if (tData.status !== 'open') throw new Error('Tournament registration is closed.');
+      if (regSnap.exists()) throw new Error('You are already registered in this match.');
+      if (slotSnap.exists()) throw new Error('Slot just taken. Pick another slot.');
+      if (tData.filledSlots >= tData.slots) throw new Error('Match is full.');
+      if (uData.coins < tData.fee) throw new Error('Not enough coins. Add coins in Wallet.');
+
+      const curCoins = Number(uData.coins) || 0;
+      const curWinning = Math.min(curCoins, Math.max(0, Number(uData.winningCoins) || 0));
+      const nextCoins = curCoins - tData.fee;
+      const nextWinning = Math.min(curWinning, nextCoins);
+
+      tx.update(userRef, {
+        coins: nextCoins,
+        winningCoins: nextWinning,
+        matchesPlayed: (uData.matchesPlayed || 0) + 1,
+        updatedAt: serverTimestamp(),
+      });
+      tx.update(trnRef, {
+        filledSlots: tData.filledSlots + 1,
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(slotRef, {
+        slot: slotNumber,
+        tournamentId: tournament.id,
+        userId: user.uid,
+        ign: uData.ign,
+        ffuid: uData.ffuid,
+        feePaid: tData.fee,
+        createdAt: serverTimestamp(),
+      });
+      tx.set(regRef, {
+        userId: user.uid,
+        tournamentId: tournament.id,
+        slot: slotNumber,
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    // Non-blocking leaderboard sync
+    void (async () => {
+      try {
+        const lbRef = doc(db, 'leaderboard', user.uid);
+        const lbSnap = await getDoc(lbRef);
+        if (lbSnap.exists()) {
+          const curLbMatches = Number(lbSnap.data().matchesPlayed) || 0;
+          await updateDoc(lbRef, {
+            matchesPlayed: curLbMatches + 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // Ignore optional leaderboard sync errors
+      }
+    })();
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      !error.message.includes('Missing or insufficient permissions') &&
+      (error.message.includes('Slot just taken') ||
+        error.message.includes('Not enough coins') ||
+        error.message.includes('already registered') ||
+        error.message.includes('registration is closed') ||
+        error.message.includes('Free Fire UID') ||
+        error.message.includes('Match is full') ||
+        error.message.includes('banned'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchTournamentCredentials(
+  tournamentId: string
+): Promise<TournamentCredentials | null> {
+  const path = `tournaments/${tournamentId}/private/credentials`;
+  try {
+    const snap = await getDoc(doc(db, 'tournaments', tournamentId, 'private', 'credentials'));
+    return snap.exists() ? (snap.data() as TournamentCredentials) : null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function submitUtrPayment(
+  user: UserProfile,
+  amount: number,
+  utr: string,
+  screenshotUrl: string
+): Promise<void> {
+  const cleanUtr = utr.trim();
+  const cleanShot = (screenshotUrl || '').trim();
+  if (!cleanShot || cleanShot.length < 20) {
+    throw new Error('Please upload your UPI payment screenshot.');
+  }
+  if (cleanShot.length > 450000) {
+    throw new Error('Payment screenshot is too large. Please upload a smaller image.');
+  }
+  const path = 'payments';
+  try {
+    const existingQ = query(
+      collection(db, 'payments'),
+      where('userId', '==', user.uid),
+      where('utr', '==', cleanUtr)
+    );
+    const existingSnap = await getDocs(existingQ);
+    if (!existingSnap.empty) {
+      throw new Error('This UTR was already submitted.');
+    }
+
+    const payRef = doc(collection(db, 'payments'));
+    await setDoc(payRef, {
+      userId: user.uid,
+      userIgn: user.ign.slice(0, 60),
+      userEmail: user.email.slice(0, 120),
+      amount,
+      utr: cleanUtr,
+      screenshotUrl: cleanShot,
+      status: 'pending',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('UTR was already submitted') ||
+        error.message.includes('payment screenshot'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+/* ==================== ADMIN OPERATIONS ==================== */
+
+export async function createTournament(input: {
+  title: string;
+  mode: TournamentMode;
+  map: string;
+  time: string;
+  fee: number;
+  prize: number;
+  perKill: number;
+  matchType: TournamentMatchType;
+  version: TournamentVersion;
+  slots: number;
+  banner: string;
+  rules?: string;
+}): Promise<void> {
+  try {
+    const ref = doc(collection(db, 'tournaments'));
+    const shortId = `#${Math.floor(1000 + Math.random() * 9000)}`;
+    await setDoc(ref, {
+      title: input.title.trim().slice(0, 100),
+      mode: input.mode,
+      map: input.map.trim().slice(0, 60),
+      time: input.time.trim().slice(0, 60),
+      fee: input.fee,
+      prize: input.prize,
+      perKill: input.perKill,
+      matchType: input.matchType,
+      version: input.version,
+      slots: Math.min(100, Math.max(2, input.slots)),
+      filledSlots: 0,
+      banner: input.banner,
+      rules: (input.rules || '').trim().slice(0, 1000),
+      shortId,
+      status: 'open',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, 'tournaments');
+  }
+}
+
+export async function updateTournamentDetails(
+  tournamentId: string,
+  updates: {
+    title: string;
+    mode: TournamentMode;
+    map: string;
+    time: string;
+    fee: number;
+    prize: number;
+    perKill?: number;
+    matchType?: TournamentMatchType;
+    version?: TournamentVersion;
+    slots: number;
+    status: TournamentStatus;
+    banner: string;
+  }
+): Promise<void> {
+  const path = `tournaments/${tournamentId}`;
+  try {
+    await updateDoc(doc(db, 'tournaments', tournamentId), {
+      title: updates.title.trim().slice(0, 100),
+      mode: updates.mode,
+      map: updates.map.trim().slice(0, 60),
+      time: updates.time.trim().slice(0, 60),
+      fee: updates.fee,
+      prize: updates.prize,
+      perKill: updates.perKill ?? 0,
+      matchType: updates.matchType ?? 'Squad',
+      version: updates.version ?? 'TPP',
+      slots: Math.min(100, Math.max(2, updates.slots)),
+      status: updates.status,
+      banner: updates.banner,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function publishTournamentRoom(
+  tournamentId: string,
+  room: string,
+  rpass: string
+): Promise<void> {
+  const path = `tournaments/${tournamentId}/private/credentials`;
+  try {
+    await setDoc(doc(db, 'tournaments', tournamentId, 'private', 'credentials'), {
+      room: room.trim().slice(0, 40),
+      rpass: rpass.trim().slice(0, 40),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removePlayerFromSlot(
+  tournament: Tournament,
+  slot: TournamentSlot
+): Promise<void> {
+  const path = `tournaments/${tournament.id}/slots/${slot.id}`;
+  try {
+    await runTransaction(db, async (tx) => {
+      const trnRef = doc(db, 'tournaments', tournament.id);
+      const userRef = doc(db, 'users', slot.userId);
+      const slotRef = doc(db, 'tournaments', tournament.id, 'slots', slot.id);
+      const regRef = doc(db, 'tournaments', tournament.id, 'registrations', slot.userId);
+
+      const [trnSnap, userSnap] = await Promise.all([tx.get(trnRef), tx.get(userRef)]);
+      if (trnSnap.exists()) {
+        const curFilled = (trnSnap.data() as Tournament).filledSlots || 0;
+        tx.update(trnRef, {
+          filledSlots: Math.max(0, curFilled - 1),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (userSnap.exists()) {
+        const curCoins = (userSnap.data() as UserProfile).coins || 0;
+        tx.update(userRef, {
+          coins: curCoins + slot.feePaid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      tx.delete(slotRef);
+      tx.delete(regRef);
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteTournamentWithRefunds(
+  tournament: Tournament
+): Promise<void> {
+  const path = `tournaments/${tournament.id}`;
+  try {
+    const slotsSnap = await getDocs(
+      query(
+        collection(db, 'tournaments', tournament.id, 'slots'),
+        where('tournamentId', '==', tournament.id)
+      )
+    );
+    const slots = slotsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TournamentSlot, 'id'>) }));
+
+    for (const s of slots) {
+      await runTransaction(db, async (tx) => {
+        const uRef = doc(db, 'users', s.userId);
+        const uSnap = await tx.get(uRef);
+        if (uSnap.exists()) {
+          const curCoins = (uSnap.data() as UserProfile).coins || 0;
+          tx.update(uRef, {
+            coins: curCoins + s.feePaid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        tx.delete(doc(db, 'tournaments', tournament.id, 'slots', s.id));
+        tx.delete(doc(db, 'tournaments', tournament.id, 'registrations', s.userId));
+      });
+    }
+
+    await deleteDoc(doc(db, 'tournaments', tournament.id, 'private', 'credentials')).catch(() => {});
+    await deleteDoc(doc(db, 'tournaments', tournament.id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function payTournamentWinner(
+  tournament: Tournament,
+  winner: UserProfile,
+  kills = 0
+): Promise<void> {
+  const path = `tournaments/${tournament.id}`;
+  try {
+    await runTransaction(db, async (tx) => {
+      const trnRef = doc(db, 'tournaments', tournament.id);
+      const userRef = doc(db, 'users', winner.uid);
+      const lbRef = doc(db, 'leaderboard', winner.uid);
+      const [trnSnap, userSnap] = await Promise.all([tx.get(trnRef), tx.get(userRef)]);
+      if (!trnSnap.exists() || !userSnap.exists()) {
+        throw new Error('Tournament or winner not found.');
+      }
+      const uData = userSnap.data() as UserProfile;
+      const killBonus = kills * (tournament.perKill || 0);
+      const totalPayout = tournament.prize + killBonus;
+      const nextRewards = (uData.rewardsEarned || 0) + totalPayout;
+      const nextKills = (uData.totalKills || 0) + Math.max(0, kills);
+      const curWinning = Math.max(0, Number(uData.winningCoins) || 0);
+
+      tx.update(userRef, {
+        coins: uData.coins + totalPayout,
+        winningCoins: curWinning + totalPayout,
+        totalKills: nextKills,
+        rewardsEarned: nextRewards,
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(lbRef, {
+        uid: winner.uid,
+        ign: winner.ign,
+        matchesPlayed: uData.matchesPlayed || 0,
+        totalKills: nextKills,
+        rewardsEarned: nextRewards,
+        updatedAt: serverTimestamp(),
+      });
+      tx.update(trnRef, {
+        status: 'done',
+        winnerUid: winner.uid,
+        winnerIgn: winner.ign,
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function processPaymentRequest(
+  payment: PaymentRequest,
+  approved: boolean,
+  coinRate: number,
+  adminEmail: string
+): Promise<void> {
+  const path = `payments/${payment.id}`;
+  try {
+    await runTransaction(db, async (tx) => {
+      const payRef = doc(db, 'payments', payment.id);
+      const userRef = doc(db, 'users', payment.userId);
+      const [paySnap, userSnap] = await Promise.all([tx.get(payRef), tx.get(userRef)]);
+
+      if (!paySnap.exists()) throw new Error('Payment not found.');
+      const curPay = paySnap.data() as PaymentRequest;
+      if (curPay.status !== 'pending') throw new Error('Payment already processed.');
+
+      tx.update(payRef, {
+        status: approved ? 'approved' : 'rejected',
+        processedBy: adminEmail,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (approved && userSnap.exists()) {
+        const curCoins = (userSnap.data() as UserProfile).coins || 0;
+        const credit = Math.round(payment.amount * coinRate);
+        tx.update(userRef, {
+          coins: curCoins + credit,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adjustPlayerCoins(
+  user: UserProfile,
+  delta: number,
+  asWinningCoins = false
+): Promise<void> {
+  const path = `users/${user.uid}`;
+  try {
+    const nextCoins = Math.max(0, (Number(user.coins) || 0) + delta);
+    const curWinning = Math.max(0, Number(user.winningCoins) || 0);
+    const nextWinning = asWinningCoins
+      ? Math.min(nextCoins, Math.max(0, curWinning + delta))
+      : Math.min(nextCoins, curWinning);
+
+    await updateDoc(doc(db, 'users', user.uid), {
+      coins: nextCoins,
+      winningCoins: nextWinning,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleBanPlayer(user: UserProfile): Promise<void> {
+  const path = `users/${user.uid}`;
+  try {
+    await updateDoc(doc(db, 'users', user.uid), {
+      banned: !user.banned,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveModeBanner(mode: TournamentMode, imageUrl: string): Promise<void> {
+  const id = modeToBannerId(mode);
+  const path = `modeBanners/${id}`;
+  try {
+    await setDoc(doc(db, 'modeBanners', id), {
+      mode,
+      imageUrl,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeModeBanner(mode: TournamentMode): Promise<void> {
+  const id = modeToBannerId(mode);
+  const path = `modeBanners/${id}`;
+  try {
+    await deleteDoc(doc(db, 'modeBanners', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveAppSettings(
+  publicSettings: PublicSettings,
+  paymentSettings: PaymentSettings
+): Promise<void> {
+  try {
+    const cleanPublic = Object.fromEntries(
+      Object.entries(publicSettings).filter(([, value]) => value !== undefined)
+    );
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'settings', 'public'), {
+      ...cleanPublic,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'settings', 'payment'), {
+      ...paymentSettings,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'settings');
+  }
+}
+
+export async function submitWithdrawalRequest(
+  user: UserProfile,
+  method: WithdrawalMethod,
+  amountRs: number,
+  payoutTarget: string,
+  withdrawCoinRate: number,
+  explicitCoins?: number
+): Promise<void> {
+  const cleanAmountRs = Math.floor(Number(amountRs) || 0);
+  const cleanTarget = payoutTarget.trim();
+
+  if (method === 'google_play') {
+    if (cleanAmountRs < 10 || cleanAmountRs > 100) {
+      throw new Error('Google Play Redeem Code withdrawal must be between Rs. 10 and Rs. 100.');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanTarget)) {
+      throw new Error('Enter a valid email address for Google Play Redeem Code delivery.');
+    }
+  } else {
+    if (cleanAmountRs < 1000 || cleanAmountRs > 5000) {
+      throw new Error('UPI withdrawal must be between Rs. 1,000 and Rs. 5,000 INR.');
+    }
+    if (!/^[\w.\-]+@[\w.\-]+$/.test(cleanTarget)) {
+      throw new Error('Enter a valid UPI ID (e.g. name@upi).');
+    }
+  }
+
+  const rate = Math.max(1, Number(withdrawCoinRate) || DEFAULT_WITHDRAW_COIN_RATE);
+  const parsedExplicit = Math.floor(Number(explicitCoins) || 0);
+  const coinsRequested =
+    parsedExplicit >= cleanAmountRs && parsedExplicit <= 10000000
+      ? parsedExplicit
+      : Math.max(1, Math.round(cleanAmountRs * rate));
+
+  const activeUid = auth.currentUser?.uid || user.uid;
+
+  const executeWithdrawalTx = async (): Promise<void> => {
+    const wRef = doc(collection(db, 'withdrawals'));
+    await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', activeUid);
+      const uSnap = await tx.get(userRef);
+      if (!uSnap.exists()) throw new Error('Player profile not found.');
+      const uData = uSnap.data() as UserProfile;
+      if (uData.banned) throw new Error('Your account is banned.');
+
+      const curCoins = Math.max(0, Math.floor(Number(uData.coins) || 0));
+      const curWinning = Math.min(curCoins, Math.max(0, Math.floor(Number(uData.winningCoins) || 0)));
+      if (curWinning < coinsRequested) {
+        throw new Error(
+          `Only Game Win Coins can be withdrawn (you have ${curWinning} Win 𝐀𝐆). UPI-added & bonus coins cannot be withdrawn.`
+        );
+      }
+
+      const safeIgn = (uData.ign || uData.name || 'Player').trim().slice(0, 60) || 'Player';
+      const safeEmail =
+        (uData.email || auth.currentUser?.email || '').trim().slice(0, 120) ||
+        `${activeUid}@player.agbattle`;
+
+      const payload: Record<string, unknown> = {
+        userId: activeUid,
+        userIgn: safeIgn,
+        userEmail: safeEmail,
+        method,
+        payoutTarget: cleanTarget.slice(0, 120),
+        coinsRequested,
+        amountRs: cleanAmountRs,
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (method === 'upi') {
+        payload.upiId = cleanTarget.slice(0, 80);
+      }
+
+      tx.set(wRef, payload);
+      tx.update(userRef, {
+        coins: curCoins - coinsRequested,
+        winningCoins: curWinning - coinsRequested,
+        lastWithdrawalId: wRef.id,
+        updatedAt: serverTimestamp(),
+      });
+    });
+  };
+
+  const path = 'withdrawals';
+  try {
+    await auth.currentUser?.getIdToken().catch(() => {});
+    try {
+      await executeWithdrawalTx();
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      if (msg.toLowerCase().includes('permission')) {
+        const repaired = await repairUserProfileIfNeeded(activeUid).catch(() => false);
+        if (repaired) {
+          await executeWithdrawalTx();
+        } else {
+          throw firstErr;
+        }
+      } else {
+        throw firstErr;
+      }
+    }
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Game Win Coins') ||
+        error.message.includes('banned') ||
+        error.message.includes('Player profile not found') ||
+        error.message.includes('withdrawal') ||
+        error.message.includes('valid'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function processWithdrawalRequest(
+  withdrawal: WithdrawalRequest,
+  approved: boolean,
+  adminEmail: string,
+  redeemCode?: string
+): Promise<void> {
+  const path = `withdrawals/${withdrawal.id}`;
+  const cleanRedeemCode = (redeemCode || '').trim().slice(0, 60);
+  if (approved && withdrawal.method === 'google_play' && !cleanRedeemCode) {
+    throw new Error('Enter the Google Play Redeem Code before approving.');
+  }
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const wRef = doc(db, 'withdrawals', withdrawal.id);
+      const userRef = doc(db, 'users', withdrawal.userId);
+      const [wSnap, uSnap] = await Promise.all([tx.get(wRef), tx.get(userRef)]);
+
+      if (!wSnap.exists()) throw new Error('Withdrawal request not found.');
+      const curW = wSnap.data() as WithdrawalRequest;
+      if (curW.status !== 'pending') throw new Error('Withdrawal already processed.');
+
+      const updatePayload: Record<string, unknown> = {
+        status: approved ? 'approved' : 'rejected',
+        processedBy: adminEmail,
+        updatedAt: serverTimestamp(),
+      };
+      if (approved && curW.method === 'google_play' && cleanRedeemCode) {
+        updatePayload.redeemCode = cleanRedeemCode;
+      }
+
+      tx.update(wRef, updatePayload);
+
+      if (!approved && uSnap.exists()) {
+        const uData = uSnap.data() as UserProfile;
+        const curCoins = Math.max(0, Number(uData.coins) || 0);
+        const curWinning = Math.max(0, Number(uData.winningCoins) || 0);
+        tx.update(userRef, {
+          coins: curCoins + curW.coinsRequested,
+          winningCoins: curWinning + curW.coinsRequested,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('Redeem Code')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function createAnnouncementItem(input: {
+  title: string;
+  category: string;
+  body: string;
+}): Promise<void> {
+  try {
+    const ref = doc(collection(db, 'announcements'));
+    await setDoc(ref, {
+      title: input.title.trim().slice(0, 120),
+      category: (input.category || 'ANNOUNCEMENT').trim().toUpperCase().slice(0, 32),
+      body: input.body.trim().slice(0, 8000),
+      active: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, 'announcements');
+  }
+}
+
+export async function deleteAnnouncementItem(id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'announcements', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `announcements/${id}`);
+  }
+}

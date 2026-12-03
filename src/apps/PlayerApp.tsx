@@ -1,0 +1,1408 @@
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  User,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  onSnapshot,
+  query,
+  where,
+} from 'firebase/firestore';
+import {
+  Bell,
+  Calendar,
+  CalendarCheck,
+  CheckCircle2,
+  ChevronRight,
+  Gamepad2,
+  Gift,
+  IndianRupee,
+  Plus,
+  RefreshCw,
+  Shield,
+  User as UserIcon,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MODE_CARD_CONFIG } from '../assets/modeArtwork';
+import { AccountSubView, AccountViews } from '../components/AccountViews';
+import { AgCoinIcon } from '../components/AgCoinIcon';
+import { AuthPortal } from '../components/AuthPortal';
+import { BrandHeader } from '../components/BrandHeader';
+import { EarnSubView, EarnViews } from '../components/EarnViews';
+import { HomeBannerCarousel } from '../components/HomeBannerCarousel';
+import { LoginSplashAnimation } from '../components/LoginSplashAnimation';
+import { MatchBrowser, MatchFilterTab } from '../components/MatchBrowser';
+import { PlayStoreBannerAd } from '../components/PlayStoreAdCard';
+import { OfflineIndicator } from '../components/PWAInstallButton';
+import { ToastBar } from '../components/ToastBar';
+import {
+  auth,
+  db,
+  DEFAULT_LOGO_URL,
+  discordProvider,
+  facebookProvider,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
+import {
+  DEFAULT_PAYMENT_SETTINGS,
+  DEFAULT_PUBLIC_SETTINGS,
+  DEFAULT_TOURNAMENT_RULES,
+  ensureUserProfile,
+  fetchTournamentCredentials,
+  formatAuthError,
+  isAdminEmail,
+  joinTournamentSlot,
+  loginPlayerWithEmail,
+  parseHiddenModes,
+  registerPlayerWithEmail,
+  resolvePublicSettings,
+} from '../services/agBattleService';
+import {
+  AnnouncementItem,
+  LeaderboardEntry,
+  ModeBanner,
+  PaymentRequest,
+  PaymentSettings,
+  PublicSettings,
+  ReferralClaim,
+  RewardLog,
+  TOURNAMENT_MODES,
+  Tournament,
+  TournamentCredentials,
+  TournamentRegistration,
+  TournamentSlot,
+  UserProfile,
+  WithdrawalRequest,
+} from '../types/ag';
+import { modeToBannerId } from '../utils/imageUtils';
+
+type BottomTab = 'earn' | 'home' | 'account';
+
+interface PlayerAppProps {
+  onOpenAdmin?: () => void;
+}
+
+export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
+  const [introDone, setIntroDone] = useState(false);
+  const [enteringArena, setEnteringArena] = useState(false);
+  const wasSignedOutRef = useRef(true);
+  const [authReady, setAuthReady] = useState(false);
+  const [fbUser, setFbUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [loadingProfile, setLoadingProfile] = useState(false);
+  const [regBlocked, setRegBlocked] = useState(false);
+
+  const [pubSet, setPubSet] = useState<PublicSettings>(DEFAULT_PUBLIC_SETTINGS);
+  const [paySet, setPaySet] = useState<PaymentSettings>(DEFAULT_PAYMENT_SETTINGS);
+  const [tournaments, setTournaments] = useState<Tournament[]>([]);
+  const [modeBanners, setModeBanners] = useState<Record<string, string>>({});
+  const [myPayments, setMyPayments] = useState<PaymentRequest[]>([]);
+  const [myWithdrawals, setMyWithdrawals] = useState<WithdrawalRequest[]>([]);
+  const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
+  const [myRegistrations, setMyRegistrations] = useState<Record<string, TournamentRegistration>>({});
+  const [myCredentials, setMyCredentials] = useState<Record<string, TournamentCredentials | null>>({});
+  const [referralClaims, setReferralClaims] = useState<ReferralClaim[]>([]);
+  const [rewardLogs, setRewardLogs] = useState<RewardLog[]>([]);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+
+  // Navigation state
+  const [bottomTab, setBottomTab] = useState<BottomTab>('home');
+  const [earnSubView, setEarnSubView] = useState<EarnSubView>('hub');
+  const [accountSubView, setAccountSubView] = useState<AccountSubView>('menu');
+  const [matchView, setMatchView] = useState<{
+    open: boolean;
+    mode: string;
+    title: string;
+    onlyMine?: boolean;
+    tab: MatchFilterTab;
+  }>({ open: false, mode: 'All', title: 'ALL MATCHES', tab: 'upcoming' });
+
+  // Auth Portal form state
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [busyAuth, setBusyAuth] = useState(false);
+
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPass, setAuthPass] = useState('');
+  const [regRefCode, setRegRefCode] = useState('');
+
+  // Modals
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  const [noticeModalOpen, setNoticeModalOpen] = useState(false);
+  const [noticeSeen, setNoticeSeen] = useState(false);
+
+  // Slot picker modal state
+  const [slotModalTournament, setSlotModalTournament] = useState<Tournament | null>(null);
+  const [takenSlots, setTakenSlots] = useState<TournamentSlot[]>([]);
+  const [selectedSlot, setSelectedSlot] = useState<number>(0);
+  const [joiningSlot, setJoiningSlot] = useState(false);
+
+  const showToast = useCallback((msg: string) => {
+    let cleanMsg = msg;
+    if (typeof msg === 'string' && msg.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(msg) as { error?: string };
+        if (parsed.error) {
+          cleanMsg = parsed.error;
+        }
+      } catch {
+        // Keep plain text
+      }
+    }
+    setToastMsg(cleanMsg);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMsg) return undefined;
+    const t = setTimeout(() => setToastMsg(null), 2800);
+    return () => clearTimeout(t);
+  }, [toastMsg]);
+
+  useEffect(() => {
+    document.title = pubSet.appName || 'AG BATTLE';
+  }, [pubSet.appName]);
+
+  useEffect(() => {
+    const color = pubSet.accentColor?.trim();
+    if (color && /^#[0-9a-fA-F]{6}$/.test(color)) {
+      document.documentElement.style.setProperty('--blue', color);
+    }
+    return () => {
+      document.documentElement.style.removeProperty('--blue');
+    };
+  }, [pubSet.accentColor]);
+
+  // Listen to public settings
+  useEffect(() => {
+    const unsub = onSnapshot(
+      doc(db, 'settings', 'public'),
+      (snap) => {
+        if (snap.exists()) {
+          setPubSet(resolvePublicSettings(snap.data() as PublicSettings));
+        }
+      },
+      (err) => {
+        console.warn('Public settings listener:', err);
+      }
+    );
+    return () => unsub();
+  }, []);
+
+  const syncSignedInUser = useCallback(
+    async (user: User) => {
+      setRegBlocked(false);
+      setAuthError(null);
+      setLoadingProfile(true);
+      try {
+        let pubData = DEFAULT_PUBLIC_SETTINGS;
+        try {
+          const pubSnap = await getDoc(doc(db, 'settings', 'public'));
+          if (pubSnap.exists()) {
+            pubData = resolvePublicSettings(pubSnap.data() as PublicSettings);
+          }
+        } catch {
+          pubData = DEFAULT_PUBLIC_SETTINGS;
+        }
+        const regOpen = pubData.registration !== false;
+        const ensured = await ensureUserProfile(
+          user,
+          regOpen,
+          pubData.refUser ?? 10,
+          pubData.refRef ?? 10
+        );
+        if (!ensured) {
+          setRegBlocked(true);
+          setProfile(null);
+        } else {
+          setProfile(ensured);
+        }
+      } catch (err) {
+        let msg = err instanceof Error ? err.message : 'Could not load player profile.';
+        try {
+          const parsed = JSON.parse(msg) as { error?: string; path?: string };
+          if (parsed.error) {
+            msg = `${parsed.error}${parsed.path ? ` (${parsed.path})` : ''}`;
+          }
+        } catch {
+          // Keep plain message
+        }
+        setAuthError(msg);
+        showToast(msg);
+      } finally {
+        setLoadingProfile(false);
+      }
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFbUser(user);
+      setAuthReady(true);
+      if (user) {
+        void syncSignedInUser(user);
+      } else {
+        wasSignedOutRef.current = true;
+        setEnteringArena(false);
+        setProfile(null);
+        setRegBlocked(false);
+        setAuthError(null);
+      }
+    });
+    return () => unsub();
+  }, [syncSignedInUser]);
+
+  useEffect(() => {
+    if (!fbUser) {
+      wasSignedOutRef.current = true;
+      return;
+    }
+    if (profile && wasSignedOutRef.current) {
+      wasSignedOutRef.current = false;
+      if (introDone) {
+        setEnteringArena(true);
+      }
+    }
+  }, [fbUser, profile, introDone]);
+
+  const hasProfile = Boolean(profile);
+
+  // Authenticated Firestore listeners
+  useEffect(() => {
+    if (!authReady || !fbUser || !hasProfile) return undefined;
+
+    const unsubUser = onSnapshot(
+      doc(db, 'users', fbUser.uid),
+      (snap) => {
+        if (snap.exists()) {
+          setProfile(snap.data() as UserProfile);
+        }
+      },
+      (error) => handleFirestoreError(error, OperationType.GET, `users/${fbUser.uid}`)
+    );
+
+    const unsubPaySet = onSnapshot(
+      doc(db, 'settings', 'payment'),
+      (snap) => {
+        if (snap.exists()) {
+          setPaySet(snap.data() as PaymentSettings);
+        }
+      },
+      (error) => handleFirestoreError(error, OperationType.GET, 'settings/payment')
+    );
+
+    const unsubBanners = onSnapshot(
+      query(collection(db, 'modeBanners'), where('mode', 'in', [...TOURNAMENT_MODES])),
+      (snap) => {
+        const map: Record<string, string> = {};
+        snap.docs.forEach((d) => {
+          const data = d.data() as ModeBanner;
+          if (data.mode && data.imageUrl) map[data.mode] = data.imageUrl;
+        });
+        setModeBanners(map);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'modeBanners')
+    );
+
+    const unsubTournaments = onSnapshot(
+      query(
+        collection(db, 'tournaments'),
+        where('status', 'in', ['open', 'ongoing', 'closed', 'done'])
+      ),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<Tournament, 'id'>),
+          }))
+          .sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+        setTournaments(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'tournaments')
+    );
+
+    const unsubPayments = onSnapshot(
+      query(collection(db, 'payments'), where('userId', '==', fbUser.uid)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<PaymentRequest, 'id'>) }))
+          .sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+        setMyPayments(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'payments')
+    );
+
+    const unsubClaims = onSnapshot(
+      query(collection(db, 'referralClaims'), where('ownerUid', '==', fbUser.uid)),
+      (snap) => {
+        setReferralClaims(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ReferralClaim, 'id'>) }))
+        );
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'referralClaims')
+    );
+
+    const unsubRewardLogs = onSnapshot(
+      query(collection(db, 'users', fbUser.uid, 'rewardLogs'), where('userId', '==', fbUser.uid)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<RewardLog, 'id'>) }))
+          .sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+        setRewardLogs(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, `users/${fbUser.uid}/rewardLogs`)
+    );
+
+    const unsubLeaderboard = onSnapshot(
+      query(collection(db, 'leaderboard'), where('rewardsEarned', '>=', 0)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as LeaderboardEntry)
+          .sort(
+            (a, b) =>
+              b.rewardsEarned - a.rewardsEarned ||
+              b.totalKills - a.totalKills ||
+              b.matchesPlayed - a.matchesPlayed
+          )
+          .slice(0, 50);
+        setLeaderboard(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'leaderboard')
+    );
+
+    const unsubWithdrawals = onSnapshot(
+      query(collection(db, 'withdrawals'), where('userId', '==', fbUser.uid)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<WithdrawalRequest, 'id'>) }))
+          .sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+        setMyWithdrawals(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'withdrawals')
+    );
+
+    const unsubAnnouncements = onSnapshot(
+      query(collection(db, 'announcements'), where('active', '==', true)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<AnnouncementItem, 'id'>) }))
+          .sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+        setAnnouncements(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'announcements')
+    );
+
+    return () => {
+      unsubUser();
+      unsubPaySet();
+      unsubBanners();
+      unsubTournaments();
+      unsubPayments();
+      unsubWithdrawals();
+      unsubAnnouncements();
+      unsubClaims();
+      unsubRewardLogs();
+      unsubLeaderboard();
+    };
+  }, [authReady, fbUser, hasProfile]);
+
+  const refreshMyRegistrations = useCallback(async () => {
+    if (!fbUser || tournaments.length === 0) {
+      setMyRegistrations({});
+      return;
+    }
+    const nextRegs: Record<string, TournamentRegistration> = {};
+    const nextCreds: Record<string, TournamentCredentials | null> = {};
+
+    await Promise.all(
+      tournaments.map(async (t) => {
+        try {
+          const regSnap = await getDoc(doc(db, 'tournaments', t.id, 'registrations', fbUser.uid));
+          if (regSnap.exists()) {
+            nextRegs[t.id] = {
+              id: regSnap.id,
+              ...(regSnap.data() as Omit<TournamentRegistration, 'id'>),
+            };
+            const creds = await fetchTournamentCredentials(t.id);
+            nextCreds[t.id] = creds;
+          }
+        } catch {
+          // Ignore individual reg fetch error
+        }
+      })
+    );
+
+    setMyRegistrations(nextRegs);
+    setMyCredentials(nextCreds);
+  }, [fbUser, tournaments]);
+
+  useEffect(() => {
+    void refreshMyRegistrations();
+  }, [refreshMyRegistrations]);
+
+  // Listen to taken slots when slot modal is open
+  useEffect(() => {
+    if (!slotModalTournament || !fbUser) {
+      setTakenSlots([]);
+      return undefined;
+    }
+    const unsub = onSnapshot(
+      query(
+        collection(db, 'tournaments', slotModalTournament.id, 'slots'),
+        where('tournamentId', '==', slotModalTournament.id)
+      ),
+      (snap) => {
+        setTakenSlots(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TournamentSlot, 'id'>) }))
+        );
+      },
+      (error) =>
+        handleFirestoreError(error, OperationType.LIST, `tournaments/${slotModalTournament.id}/slots`)
+    );
+    return () => unsub();
+  }, [slotModalTournament, fbUser]);
+
+  const handleEmailRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (!pubSet.registration) {
+      return showToast('New player registrations are closed');
+    }
+    if (
+      !firstName.trim() ||
+      !mobile.trim() ||
+      !/^\S+@\S+\.\S+$/.test(authEmail.trim()) ||
+      authPass.length < 6
+    ) {
+      const msg = 'Fill First Name, Phone Number, valid Email Address, and 6+ char Password';
+      setAuthError(msg);
+      return showToast(msg);
+    }
+    setBusyAuth(true);
+    try {
+      const user = await registerPlayerWithEmail(
+        {
+          firstName,
+          lastName,
+          mobile,
+          email: authEmail,
+          password: authPass,
+          refCode: regRefCode,
+        },
+        pubSet.registration
+      );
+      await user.getIdToken(true).catch(() => {});
+      await syncSignedInUser(user);
+      showToast(`Welcome to ${pubSet.appName}!`);
+    } catch (err) {
+      const msg = formatAuthError(err);
+      setAuthError(msg);
+      showToast(msg);
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleEmailLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (!/^\S+@\S+\.\S+$/.test(authEmail.trim()) || !authPass) {
+      const msg = 'Enter your registered email address and password';
+      setAuthError(msg);
+      return showToast(msg);
+    }
+    setBusyAuth(true);
+    try {
+      const user = await loginPlayerWithEmail(authEmail, authPass);
+      await user.getIdToken(true).catch(() => {});
+      await syncSignedInUser(user);
+    } catch (err) {
+      const msg = formatAuthError(err);
+      setAuthError(msg);
+      showToast(msg);
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    setBusyAuth(true);
+    try {
+      const res = await signInWithPopup(auth, googleProvider);
+      if (res.user) {
+        await res.user.getIdToken(true).catch(() => {});
+        await syncSignedInUser(res.user);
+      }
+    } catch (err) {
+      const msg = formatAuthError(err);
+      setAuthError(msg);
+      showToast(msg);
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleFacebookSignIn = async () => {
+    setAuthError(null);
+    setBusyAuth(true);
+    try {
+      const res = await signInWithPopup(auth, facebookProvider);
+      if (res.user) {
+        await res.user.getIdToken(true).catch(() => {});
+        await syncSignedInUser(res.user);
+      }
+    } catch (err) {
+      const msg = formatAuthError(err);
+      setAuthError(msg);
+      showToast(msg);
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleDiscordSignIn = async () => {
+    setAuthError(null);
+    setBusyAuth(true);
+    try {
+      const res = await signInWithPopup(auth, discordProvider);
+      if (res.user) {
+        await res.user.getIdToken(true).catch(() => {});
+        await syncSignedInUser(res.user);
+      }
+    } catch (err) {
+      const msg = formatAuthError(err);
+      setAuthError(msg);
+      showToast(msg);
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await signOut(auth);
+    setProfile(null);
+    setAuthError(null);
+    setRegBlocked(false);
+    setSlotModalTournament(null);
+    setBottomTab('home');
+    setMatchView({ open: false, mode: 'All', title: 'ALL MATCHES', tab: 'upcoming' });
+  };
+
+  const openSlotPicker = (t: Tournament) => {
+    if (!profile) return;
+    if (t.status !== 'open') return showToast('Registration is closed');
+    if (!/^\d{6,14}$/.test(profile.ffuid)) {
+      showToast('Add your 6-14 digit Free Fire UID in My Profile first');
+      setMatchView((v) => ({ ...v, open: false }));
+      setBottomTab('account');
+      setAccountSubView('edit_profile');
+      return;
+    }
+    if (myRegistrations[t.id]) return showToast('Already registered');
+    if (t.filledSlots >= t.slots) return showToast('Match full');
+    if (profile.coins < t.fee) {
+      showToast('Not enough coins. Add coins in Wallet');
+      setMatchView((v) => ({ ...v, open: false }));
+      setBottomTab('account');
+      setAccountSubView('wallet');
+      return;
+    }
+    setSelectedSlot(0);
+    setSlotModalTournament(t);
+  };
+
+  const handleConfirmJoin = async () => {
+    if (!profile || !slotModalTournament || !selectedSlot) return;
+    setJoiningSlot(true);
+    try {
+      await joinTournamentSlot(profile, slotModalTournament, selectedSlot);
+      showToast(`Registered in slot ${selectedSlot}`);
+      setSlotModalTournament(null);
+      setSelectedSlot(0);
+      await refreshMyRegistrations();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not book slot');
+    } finally {
+      setJoiningSlot(false);
+    }
+  };
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`${label} copied`);
+    } catch {
+      showToast(`${label}: ${text}`);
+    }
+  };
+
+  const openWalletDirect = () => {
+    setMatchView((v) => ({ ...v, open: false }));
+    setBottomTab('account');
+    setAccountSubView('wallet');
+  };
+
+  const openLeaderboardDirect = () => {
+    setMatchView((v) => ({ ...v, open: false }));
+    setBottomTab('account');
+    setAccountSubView('leaderboard');
+  };
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    tournaments.forEach((t) => {
+      if (t.status === 'open' || t.status === 'ongoing') {
+        counts[t.mode] = (counts[t.mode] || 0) + 1;
+      }
+    });
+    return counts;
+  }, [tournaments]);
+
+  const myJoinedTournaments = useMemo(
+    () => tournaments.filter((t) => Boolean(myRegistrations[t.id])),
+    [tournaments, myRegistrations]
+  );
+
+  const unreadNoticeCount = !noticeSeen ? announcements.length + (pubSet.announcement ? 1 : 0) : 0;
+  const logoSrc = pubSet.logoUrl || DEFAULT_LOGO_URL;
+
+  if (!introDone || !authReady) {
+    return (
+      <LoginSplashAnimation
+        appName={pubSet.appName}
+        logoUrl={pubSet.logoUrl}
+        statusText="LOADING..."
+        durationMs={1800}
+        onComplete={() => setIntroDone(true)}
+      />
+    );
+  }
+
+  if (fbUser && ((loadingProfile && !profile) || enteringArena)) {
+    return (
+      <LoginSplashAnimation
+        appName={pubSet.appName}
+        logoUrl={pubSet.logoUrl}
+        statusText="ENTERING ARENA..."
+        durationMs={1350}
+        onComplete={() => setEnteringArena(false)}
+      />
+    );
+  }
+
+  // Maintenance gate
+  if (pubSet.maintenance) {
+    return (
+      <div className="ag-wrap">
+        <div className="py-9 text-center">
+          <BrandHeader appName={pubSet.appName} logoUrl={pubSet.logoUrl} size="lg" />
+        </div>
+        <div className="ag-card text-center">
+          <h2 className="ag-h2">Under maintenance</h2>
+          <p className="text-[13px] text-[#7d8db0]">
+            {pubSet.maintenanceMessage || `${pubSet.appName} is being updated. Please check back soon.`}
+          </p>
+          {pubSet.announcement ? (
+            <div className="ag-notice mt-4 text-left">{pubSet.announcement}</div>
+          ) : null}
+          {fbUser ? (
+            <button type="button" className="ag-btn ghost mt-4" onClick={handleLogout}>
+              Logout
+            </button>
+          ) : null}
+        </div>
+        <ToastBar message={toastMsg} />
+      </div>
+    );
+  }
+
+  // Unauthenticated / Profile Recovery / Login & Register View
+  if (!fbUser || !profile) {
+    return (
+      <>
+        <AuthPortal
+          pubSet={pubSet}
+          fbUser={fbUser}
+          regBlocked={regBlocked}
+          authError={authError}
+          busyAuth={busyAuth}
+          loadingProfile={loadingProfile}
+          authMode={authMode}
+          setAuthMode={setAuthMode}
+          setAuthError={setAuthError}
+          firstName={firstName}
+          setFirstName={setFirstName}
+          lastName={lastName}
+          setLastName={setLastName}
+          mobile={mobile}
+          setMobile={setMobile}
+          authEmail={authEmail}
+          setAuthEmail={setAuthEmail}
+          authPass={authPass}
+          setAuthPass={setAuthPass}
+          regRefCode={regRefCode}
+          setRegRefCode={setRegRefCode}
+          onEmailLogin={handleEmailLogin}
+          onEmailRegister={handleEmailRegister}
+          onGoogleSignIn={handleGoogleSignIn}
+          onFacebookSignIn={handleFacebookSignIn}
+          onDiscordSignIn={handleDiscordSignIn}
+          onRetryProfile={() => fbUser && void syncSignedInUser(fbUser)}
+          onLogout={handleLogout}
+          showToast={showToast}
+        />
+        <ToastBar message={toastMsg} />
+      </>
+    );
+  }
+
+  // Banned state
+  if (profile.banned) {
+    return (
+      <div className="ag-wrap">
+        <div className="ag-top">
+          <BrandHeader appName={pubSet.appName} logoUrl={pubSet.logoUrl} />
+        </div>
+        <div className="ag-card text-center" style={{ borderColor: '#ef4444' }}>
+          <h2 className="ag-h2" style={{ color: '#ef4444' }}>
+            Account Suspended
+          </h2>
+          <p className="text-[13px] text-[#7d8db0] mb-3">
+            This account ({profile.email}) has been banned by an administrator.
+          </p>
+          <button type="button" className="ag-btn ghost" onClick={handleLogout}>
+            Logout
+          </button>
+        </div>
+        <ToastBar message={toastMsg} />
+      </div>
+    );
+  }
+
+  const displayedMatches =
+    matchView.mode === 'All'
+      ? tournaments
+      : tournaments.filter((t) => t.mode === matchView.mode);
+
+  const myOngoingCount = myJoinedTournaments.filter((t) => t.status === 'ongoing').length;
+  const myUpcomingCount = myJoinedTournaments.filter(
+    (t) => t.status === 'open' || t.status === 'closed'
+  ).length;
+  const myDoneCount = myJoinedTournaments.filter((t) => t.status === 'done').length;
+
+  const hiddenModeSet = parseHiddenModes(pubSet.hiddenModesCsv);
+  const visibleModeCards = MODE_CARD_CONFIG.filter((c) => !hiddenModeSet.has(c.mode));
+  const earnEnabled = pubSet.earnEnabled !== false;
+  const effectiveBottomTab: BottomTab = !earnEnabled && bottomTab === 'earn' ? 'home' : bottomTab;
+  const showHomeQuickDaily = earnEnabled && pubSet.dailyTasksEnabled !== false;
+  const showHomeQuickSpin = earnEnabled && pubSet.spinEnabled !== false;
+  const showHomeQuickWatch = earnEnabled && pubSet.watchAdsEnabled !== false;
+
+  return (
+    <div className="min-h-screen bg-[#070d1d] text-[#f1f5f9] pb-20">
+      {/* Sticky App Header (Single-Row Compact Top Bar) */}
+      <header className="sticky top-0 z-30 bg-[#091126]/95 backdrop-blur-md border-b border-[#162344]">
+        <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <img
+              src={logoSrc}
+              alt={pubSet.appName}
+              className="w-10 h-10 rounded-full border border-[#28427a] object-cover shrink-0"
+              referrerPolicy="no-referrer"
+            />
+            <div className="min-w-0">
+              <p className="text-[11px] text-[#94a3b8] leading-none">Welcome Back,</p>
+              <p className="text-sm font-extrabold tracking-wide text-white uppercase truncate mt-0.5">
+                {pubSet.appName}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {isAdminEmail(profile.email) && onOpenAdmin ? (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="flex items-center gap-1.5 rounded-full bg-sky-500/15 border border-sky-400/50 px-3 h-10 text-xs font-extrabold text-sky-300 hover:bg-sky-500/25 transition-colors"
+                aria-label="Open Admin Panel"
+              >
+                <Shield className="w-3.5 h-3.5" />
+                <span>Admin</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={openWalletDirect}
+              className="flex items-center gap-2 rounded-full bg-[#122042] border border-[#22396e] pl-2.5 pr-3 h-10 hover:bg-[#172954] transition-colors"
+              aria-label="Open Wallet"
+            >
+              <AgCoinIcon size="sm" />
+              <span className="font-extrabold text-sm text-white tabular-nums">
+                {profile.coins}
+              </span>
+              <Plus className="w-4 h-4 text-white stroke-[2.5]" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setNoticeSeen(true);
+                setMatchView((v) => ({ ...v, open: false }));
+                setBottomTab('account');
+                setAccountSubView('announcements');
+              }}
+              className="relative w-10 h-10 rounded-full flex items-center justify-center text-white hover:bg-[#122042] transition-colors"
+              aria-label="Notifications"
+            >
+              <Bell className="w-5 h-5" />
+              <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#facc15] text-slate-950 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                {unreadNoticeCount}
+              </span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content Area */}
+      <main className="max-w-5xl mx-auto px-4 pt-4">
+        {matchView.open ? (
+          <MatchBrowser
+            title={matchView.title}
+            onlyMine={matchView.onlyMine}
+            tournaments={displayedMatches}
+            modeBanners={modeBanners}
+            myRegistrations={myRegistrations}
+            myCredentials={myCredentials}
+            pubSet={pubSet}
+            activeTab={matchView.tab}
+            setActiveTab={(tab) => setMatchView((v) => ({ ...v, tab }))}
+            onBack={() => setMatchView((v) => ({ ...v, open: false }))}
+            onJoinMatch={openSlotPicker}
+            onCopyRoom={copyText}
+            onOpenLeaderboard={openLeaderboardDirect}
+          />
+        ) : effectiveBottomTab === 'home' ? (
+          <div className="space-y-5 pb-6">
+            {/* Tournament Rules Card */}
+            {pubSet.rulesCardEnabled !== false ? (
+              <button
+                type="button"
+                onClick={() => setRulesModalOpen(true)}
+                className="w-full rounded-2xl border border-[#1d3366] bg-[#0e1938] hover:bg-[#122047] px-4 py-3.5 flex items-center justify-between gap-3 transition-colors text-left"
+              >
+                <div className="flex items-center gap-3.5">
+                  <div className="w-10 h-10 rounded-xl bg-slate-400/20 text-slate-300 flex items-center justify-center shrink-0">
+                    <Shield className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-extrabold text-white">Tournament Rules</h2>
+                    <p className="text-xs text-[#94a3b8]">Read rules before joining</p>
+                  </div>
+                </div>
+                <span className="w-9 h-9 rounded-full bg-[#132959] text-sky-400 flex items-center justify-center shrink-0">
+                  <ChevronRight className="w-4 h-4" />
+                </span>
+              </button>
+            ) : null}
+
+            {/* Auto-Scrolling Promo Carousel (Support · WhatsApp · Instagram) */}
+            <HomeBannerCarousel
+              pubSet={pubSet}
+              onOpenSupport={() => {
+                setBottomTab('account');
+                setAccountSubView('support');
+              }}
+            />
+
+            {/* Quick Action Tiles */}
+            {(showHomeQuickDaily || showHomeQuickSpin || showHomeQuickWatch) ? (
+              <div className="grid grid-cols-3 gap-3">
+                {showHomeQuickDaily ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBottomTab('earn');
+                      setEarnSubView('daily');
+                    }}
+                    className="rounded-2xl border border-[#1d315c] bg-[#0e1938] hover:border-[#2e5299] p-4 flex flex-col items-center gap-2.5 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-xl bg-emerald-500 text-slate-950 flex items-center justify-center shadow">
+                      <CalendarCheck className="w-6 h-6" />
+                    </div>
+                    <span className="text-xs font-bold text-white whitespace-nowrap">Daily Task</span>
+                  </button>
+                ) : null}
+
+                {showHomeQuickSpin ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBottomTab('earn');
+                      setEarnSubView('spin');
+                    }}
+                    className="rounded-2xl border border-[#1d315c] bg-[#0e1938] hover:border-[#2e5299] p-4 flex flex-col items-center gap-2.5 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-amber-400 via-pink-500 to-indigo-500 text-white flex items-center justify-center shadow">
+                      <Gift className="w-5 h-5" />
+                    </div>
+                    <span className="text-xs font-bold text-white whitespace-nowrap">Spin &amp; Win</span>
+                  </button>
+                ) : null}
+
+                {showHomeQuickWatch ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBottomTab('earn');
+                      setEarnSubView('watch');
+                    }}
+                    className="rounded-2xl border border-[#1d315c] bg-[#0e1938] hover:border-[#2e5299] p-4 flex flex-col items-center gap-2.5 transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-xl bg-amber-400/20 flex items-center justify-center shadow">
+                      <AgCoinIcon size="sm" />
+                    </div>
+                    <span className="text-xs font-bold text-white whitespace-nowrap">Free Coins</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Featured Tournaments 3x3 Category Grid */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-lg font-extrabold text-white">
+                  {pubSet.homeSectionTitle || 'Featured Tournaments'}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMatchView({
+                      open: true,
+                      mode: 'All',
+                      title: 'ALL MATCHES',
+                      onlyMine: false,
+                      tab: 'upcoming',
+                    })
+                  }
+                  className="text-xs font-bold text-[#1ea1ff] flex items-center gap-1 hover:underline"
+                >
+                  <span>View All</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 lg:grid-cols-5 gap-2.5">
+                {visibleModeCards.map((cat) => {
+                  const customImg =
+                    modeBanners[cat.mode] || modeBanners[modeToBannerId(cat.mode)] || cat.image;
+                  const count = categoryCounts[cat.mode] || 0;
+                  return (
+                    <button
+                      key={cat.mode}
+                      type="button"
+                      onClick={() =>
+                        setMatchView({
+                          open: true,
+                          mode: cat.mode,
+                          title: cat.title,
+                          onlyMine: false,
+                          tab: 'upcoming',
+                        })
+                      }
+                      className="rounded-xl overflow-hidden border border-[#1d315c] bg-[#0d1936] hover:border-[#1ea1ff] transition-all text-left flex flex-col group"
+                    >
+                      <div className="relative aspect-square w-full bg-[#091229] overflow-hidden">
+                        <img
+                          src={customImg}
+                          alt={cat.title}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                          referrerPolicy="no-referrer"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
+                        <span className="absolute top-1.5 right-1.5 min-w-[22px] h-5 px-1.5 rounded bg-black/75 border border-white/15 text-[11px] font-extrabold text-white flex items-center justify-center tabular-nums">
+                          {count}
+                        </span>
+                        <div className="absolute bottom-1.5 left-1.5 right-1.5 text-center">
+                          <span className="text-[11px] font-black uppercase tracking-tight text-white drop-shadow">
+                            {cat.badgeText}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="py-2 px-1 text-center bg-[#101c3d]">
+                        <span className="text-[10.5px] font-extrabold text-white tracking-wide uppercase block truncate">
+                          {cat.title}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* My Contests Section */}
+            {pubSet.myContestsEnabled !== false ? (
+              <section className="space-y-3 pt-1">
+                <div>
+                  <h2 className="text-lg font-extrabold text-white">My Contests</h2>
+                  <p className="text-xs text-[#94a3b8]">Your tournament journey</p>
+                </div>
+                <div className="grid grid-cols-3 gap-3">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMatchView({
+                        open: true,
+                        mode: 'All',
+                        title: 'MY CONTESTS',
+                        onlyMine: true,
+                        tab: 'ongoing',
+                      })
+                    }
+                    className="rounded-2xl border border-[#1d315c] bg-[#0e1938] hover:border-[#2e5299] p-4 flex flex-col items-center gap-2 transition-colors"
+                  >
+                    <div className="w-10 h-10 rounded-full bg-sky-500/15 text-[#1ea1ff] flex items-center justify-center">
+                      <RefreshCw className="w-5 h-5" />
+                    </div>
+                    <span className="text-xs font-bold text-white">Ongoing</span>
+                    {myOngoingCount > 0 ? (
+                      <span className="text-[10px] font-bold text-sky-400 tabular-nums">
+                        {myOngoingCount} active
+                      </span>
+                    ) : null}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMatchView({
+                        open: true,
+                        mode: 'All',
+                        title: 'MY CONTESTS',
+                        onlyMine: true,
+                        tab: 'upcoming',
+                      })
+                    }
+                    className="rounded-2xl border border-[#1d315c] bg-[#0e1938] hover:border-[#2e5299] p-4 flex flex-col items-center gap-2 transition-colors"
+                  >
+                    <div className="w-10 h-10 rounded-full bg-sky-500/15 text-[#1ea1ff] flex items-center justify-center">
+                      <Calendar className="w-5 h-5" />
+                    </div>
+                    <span className="text-xs font-bold text-white">Upcoming</span>
+                    {myUpcomingCount > 0 ? (
+                      <span className="text-[10px] font-bold text-sky-400 tabular-nums">
+                        {myUpcomingCount} booked
+                      </span>
+                    ) : null}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMatchView({
+                        open: true,
+                        mode: 'All',
+                        title: 'MY CONTESTS',
+                        onlyMine: true,
+                        tab: 'results',
+                      })
+                    }
+                    className="rounded-2xl border border-[#1d315c] bg-[#0e1938] hover:border-[#2e5299] p-4 flex flex-col items-center gap-2 transition-colors"
+                  >
+                    <div className="w-10 h-10 rounded-full bg-sky-500/15 text-[#1ea1ff] flex items-center justify-center">
+                      <CheckCircle2 className="w-5 h-5" />
+                    </div>
+                    <span className="text-xs font-bold text-white">Completed</span>
+                    {myDoneCount > 0 ? (
+                      <span className="text-[10px] font-bold text-emerald-400 tabular-nums">
+                        {myDoneCount} done
+                      </span>
+                    ) : null}
+                  </button>
+                </div>
+              </section>
+            ) : null}
+
+            {/* Google Play Store Sponsored Ad */}
+            <PlayStoreBannerAd pubSet={pubSet} seedIndex={2} />
+          </div>
+        ) : effectiveBottomTab === 'earn' ? (
+          <EarnViews
+            profile={profile}
+            pubSet={pubSet}
+            rewardLogs={rewardLogs}
+            subView={earnSubView}
+            setSubView={setEarnSubView}
+            onOpenMatches={() =>
+              setMatchView({
+                open: true,
+                mode: 'All',
+                title: 'ALL MATCHES',
+                onlyMine: false,
+                tab: 'upcoming',
+              })
+            }
+            onOpenWallet={openWalletDirect}
+            showToast={showToast}
+          />
+        ) : (
+          <AccountViews
+            fbUser={fbUser}
+            profile={profile}
+            pubSet={pubSet}
+            paySet={paySet}
+            myPayments={myPayments}
+            myWithdrawals={myWithdrawals}
+            rewardLogs={rewardLogs}
+            announcements={announcements}
+            referralClaims={referralClaims}
+            leaderboard={leaderboard}
+            subView={accountSubView}
+            setSubView={setAccountSubView}
+            onOpenAnnouncement={() => {
+              setNoticeSeen(true);
+              setAccountSubView('announcements');
+            }}
+            onOpenWatchAds={() => {
+              setBottomTab('earn');
+              setEarnSubView('watch');
+            }}
+            onOpenAdmin={onOpenAdmin}
+            onLogout={handleLogout}
+            showToast={showToast}
+          />
+        )}
+      </main>
+
+      {/* Bottom Thumb Navigation */}
+      <nav
+        className="fixed bottom-0 left-0 right-0 z-30 bg-[#080f22]/95 backdrop-blur-md border-t border-[#18264a]"
+        aria-label="Primary Navigation"
+      >
+        <div
+          className={`max-w-5xl mx-auto grid h-16 ${
+            earnEnabled ? 'grid-cols-3' : 'grid-cols-2'
+          }`}
+        >
+          {earnEnabled ? (
+            <button
+              type="button"
+              onClick={() => {
+                setMatchView((v) => ({ ...v, open: false }));
+                setBottomTab('earn');
+                setEarnSubView('hub');
+              }}
+              className={`flex flex-col items-center justify-center gap-1 text-[11px] font-bold transition-colors ${
+                !matchView.open && effectiveBottomTab === 'earn'
+                  ? 'text-[#1ea1ff]'
+                  : 'text-[#94a3b8] hover:text-white'
+              }`}
+            >
+              <IndianRupee className="w-5 h-5" />
+              <span>Earn</span>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={() => {
+              setMatchView((v) => ({ ...v, open: false }));
+              setBottomTab('home');
+            }}
+            className={`flex flex-col items-center justify-center gap-1 text-[11px] font-bold transition-colors ${
+              !matchView.open && effectiveBottomTab === 'home'
+                ? 'text-[#1ea1ff]'
+                : 'text-[#94a3b8] hover:text-white'
+            }`}
+          >
+            <Gamepad2 className="w-5 h-5" />
+            <span>Home</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMatchView((v) => ({ ...v, open: false }));
+              setBottomTab('account');
+              setAccountSubView('menu');
+            }}
+            className={`flex flex-col items-center justify-center gap-1 text-[11px] font-bold transition-colors ${
+              !matchView.open && effectiveBottomTab === 'account'
+                ? 'text-[#1ea1ff]'
+                : 'text-[#94a3b8] hover:text-white'
+            }`}
+          >
+            <UserIcon className="w-5 h-5" />
+            <span>Account</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Tournament Rules Modal */}
+      {rulesModalOpen ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setRulesModalOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md max-h-[84vh] flex flex-col rounded-2xl border border-[#20396e] bg-[#0b142b] p-5 space-y-3">
+            <div className="flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <Shield className="w-5 h-5 text-[#1ea1ff]" />
+                <h3 className="text-base font-bold text-white">Official Tournament Rules</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRulesModalOpen(false)}
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-xs text-[#e2e8f0] whitespace-pre-line leading-relaxed overflow-y-auto pr-1 space-y-1">
+              {pubSet.rulesText || DEFAULT_TOURNAMENT_RULES}
+            </div>
+            <button
+              type="button"
+              onClick={() => setRulesModalOpen(false)}
+              className="w-full h-10 rounded-xl bg-[#1ea1ff] text-xs font-bold text-white shrink-0"
+            >
+              I Understand
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Notifications & Announcements Modal */}
+      {noticeModalOpen ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setNoticeModalOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[#20396e] bg-[#0b142b] p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Bell className="w-5 h-5 text-[#facc15]" />
+                <h3 className="text-base font-bold text-white">Announcements</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNoticeModalOpen(false)}
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {pubSet.announcement ? (
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3.5 text-xs text-sky-100 leading-relaxed">
+                {pubSet.announcement}
+              </div>
+            ) : (
+              <p className="text-xs text-[#94a3b8]">No new admin announcements right now.</p>
+            )}
+            <button
+              type="button"
+              onClick={() => setNoticeModalOpen(false)}
+              className="w-full h-10 rounded-xl bg-[#1ea1ff] text-xs font-bold text-white"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Slot Selector Bottom Sheet */}
+      {slotModalTournament ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 flex items-end justify-center"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSlotModalTournament(null);
+          }}
+        >
+          <div className="bg-[#0a0f1b] border border-[#22345c] rounded-t-3xl w-full max-w-[540px] max-h-[88vh] overflow-auto p-5">
+            <div className="w-10 h-1 bg-slate-700 rounded-full mx-auto mb-3" />
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-[15px] font-bold">{slotModalTournament.title}</h3>
+              <button
+                type="button"
+                className="ag-btn sm ghost"
+                onClick={() => setSlotModalTournament(null)}
+              >
+                Close
+              </button>
+            </div>
+            <p className="text-[12.5px] text-[#7d8db0] mt-1">
+              {slotModalTournament.mode} · {slotModalTournament.time} · Entry{' '}
+              {slotModalTournament.fee} coins
+            </p>
+
+            <h2 className="ag-h2 mt-3.5">Choose your slot</h2>
+            <div className="ag-slots">
+              {Array.from({ length: slotModalTournament.slots }, (_, idx) => {
+                const n = idx + 1;
+                const isTaken = takenSlots.some((s) => s.slot === n);
+                const isSelected = selectedSlot === n;
+                return (
+                  <button
+                    key={n}
+                    type="button"
+                    disabled={isTaken}
+                    className={isTaken ? 'taken' : isSelected ? 'sel' : ''}
+                    onClick={() => setSelectedSlot(n)}
+                  >
+                    {n}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex gap-3.5 text-[11px] text-[#7d8db0] my-2">
+              <span className="inline-flex items-center gap-1.5">
+                <i className="inline-block w-2.5 h-2.5 rounded-sm border border-[#22345c]" />
+                Available
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <i className="inline-block w-2.5 h-2.5 rounded-sm bg-[#2f7bff] border border-[#2f7bff]" />
+                Selected
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <i className="inline-block w-2.5 h-2.5 rounded-sm border border-dashed border-[#22345c]" />
+                Taken
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className="ag-btn"
+              disabled={!selectedSlot || joiningSlot}
+              onClick={handleConfirmJoin}
+            >
+              {joiningSlot
+                ? 'Booking slot...'
+                : selectedSlot
+                ? `Confirm slot ${selectedSlot} | Pay ${slotModalTournament.fee} coins`
+                : 'Select a slot'}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <OfflineIndicator />
+      <ToastBar message={toastMsg} />
+    </div>
+  );
+}

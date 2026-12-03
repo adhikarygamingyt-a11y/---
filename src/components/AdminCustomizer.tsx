@@ -1,0 +1,1374 @@
+import {
+  Coins,
+  FileText,
+  Globe,
+  Layers,
+  Palette,
+  RotateCcw,
+  Save,
+  Settings,
+  ShieldCheck,
+  Wallet,
+} from 'lucide-react';
+import { useState } from 'react';
+import { DEFAULT_LOGO_URL } from '../firebase';
+import {
+  DEFAULT_ABOUT_TEXT,
+  DEFAULT_CONTACT_TEXT,
+  DEFAULT_FAQ_TEXT,
+  DEFAULT_INSTAGRAM_URL,
+  DEFAULT_PRIVACY_POLICY,
+  DEFAULT_PUBLIC_SETTINGS,
+  DEFAULT_REDEEM_TIERS,
+  DEFAULT_SUPPORT_EMAIL,
+  DEFAULT_TELEGRAM_HANDLE,
+  DEFAULT_TELEGRAM_URL,
+  DEFAULT_TERMS_CONDITIONS,
+  DEFAULT_TOURNAMENT_RULES,
+  DEFAULT_UPI_TIERS,
+  DEFAULT_WHATSAPP_CHANNEL_URL,
+  DEFAULT_WITHDRAW_COIN_RATE,
+  parseHiddenModes,
+  parseSpinSlices,
+  saveAppSettings,
+  seedSampleTournaments,
+} from '../services/agBattleService';
+import { FEATURED_CATEGORIES, PaymentSettings, PublicSettings } from '../types/ag';
+import { readCompressedImage } from '../utils/imageUtils';
+import { RedeemCodePhoto, UpiMethodPhoto } from './PaymentMethodArtwork';
+
+type CustomizeSubTab =
+  | 'brand'
+  | 'modules'
+  | 'economy'
+  | 'wallet'
+  | 'support'
+  | 'pages'
+  | 'system';
+
+const ACCENT_PRESETS = ['#2f7bff', '#0ea5e9', '#6d28d9', '#10b981', '#f59e0b', '#ef4444'];
+
+interface AdminCustomizerProps {
+  setDraft: PublicSettings;
+  setSetDraft: React.Dispatch<React.SetStateAction<PublicSettings>>;
+  upiDraft: string;
+  setUpiDraft: (v: string) => void;
+  paySet: PaymentSettings;
+  onSaveAll: (e: React.FormEvent) => void;
+  onExportJson: () => void;
+  showToast: (msg: string) => void;
+}
+
+export function AdminCustomizer({
+  setDraft,
+  setSetDraft,
+  upiDraft,
+  setUpiDraft,
+  paySet,
+  onSaveAll,
+  onExportJson,
+  showToast,
+}: AdminCustomizerProps) {
+  const [subTab, setSubTab] = useState<CustomizeSubTab>('brand');
+  const [savingPhoto, setSavingPhoto] = useState<
+    'logo' | 'promo' | 'upi' | 'redeem' | 'ad' | null
+  >(null);
+
+  const subTabs: { id: CustomizeSubTab; label: string; icon: React.ReactNode }[] = [
+    { id: 'brand', label: 'Brand & Home', icon: <Palette className="w-4 h-4" /> },
+    { id: 'modules', label: 'Modules (A–Z)', icon: <Layers className="w-4 h-4" /> },
+    { id: 'economy', label: 'Earn & Spin', icon: <Coins className="w-4 h-4" /> },
+    { id: 'wallet', label: 'Wallet & Payouts', icon: <Wallet className="w-4 h-4" /> },
+    { id: 'support', label: 'Support & Social', icon: <Globe className="w-4 h-4" /> },
+    { id: 'pages', label: 'Pages & Ads', icon: <FileText className="w-4 h-4" /> },
+    { id: 'system', label: 'System & Backups', icon: <Settings className="w-4 h-4" /> },
+  ];
+
+  const hiddenModes = parseHiddenModes(setDraft.hiddenModesCsv);
+  const spinPreviewSlices = parseSpinSlices(setDraft.spinSlicesCsv);
+
+  const handleToggleMode = (mode: string) => {
+    const next = new Set(hiddenModes);
+    if (next.has(mode)) {
+      next.delete(mode);
+    } else {
+      next.add(mode);
+    }
+    setSetDraft((s) => ({ ...s, hiddenModesCsv: Array.from(next).join(', ') }));
+  };
+
+  const handleImageUpload = async (
+    field: 'logoUrl' | 'promoBannerUrl' | 'upiLogoUrl' | 'redeemLogoUrl' | 'customPlayAdLogoUrl',
+    file: File | undefined,
+    maxWidth: number
+  ) => {
+    if (!file) return;
+    setSavingPhoto(
+      field === 'logoUrl'
+        ? 'logo'
+        : field === 'promoBannerUrl'
+        ? 'promo'
+        : field === 'upiLogoUrl'
+        ? 'upi'
+        : field === 'redeemLogoUrl'
+        ? 'redeem'
+        : 'ad'
+    );
+    try {
+      const compressed = await readCompressedImage(file, maxWidth);
+      const next = { ...setDraft, [field]: compressed };
+      setSetDraft(next);
+      await saveAppSettings(next, { upi: upiDraft.trim() || paySet.upi });
+      showToast(
+        field === 'logoUrl'
+          ? 'App logo updated live'
+          : field === 'promoBannerUrl'
+          ? 'Home promo banner updated live'
+          : field === 'upiLogoUrl'
+          ? 'UPI photo updated live'
+          : field === 'redeemLogoUrl'
+          ? 'Google Play Redeem photo updated live'
+          : 'Advertiser logo updated live'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not upload image');
+    } finally {
+      setSavingPhoto(null);
+    }
+  };
+
+  const handleRestoreImage = async (
+    field: 'logoUrl' | 'promoBannerUrl' | 'upiLogoUrl' | 'redeemLogoUrl' | 'customPlayAdLogoUrl'
+  ) => {
+    const nextValue = field === 'logoUrl' ? DEFAULT_LOGO_URL : '';
+    const next = { ...setDraft, [field]: nextValue };
+    setSetDraft(next);
+    try {
+      await saveAppSettings(next, { upi: upiDraft.trim() || paySet.upi });
+      showToast('Default artwork restored');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not restore image');
+    }
+  };
+
+  const renderToggleRow = (
+    key: keyof PublicSettings,
+    title: string,
+    description: string,
+    invertTruth = false
+  ) => {
+    const rawVal = setDraft[key];
+    const enabled = invertTruth ? Boolean(rawVal) : rawVal !== false;
+    return (
+      <div
+        key={String(key)}
+        className="rounded-xl border border-[#1d315c] bg-[#081024] p-3.5 flex items-center justify-between gap-3"
+      >
+        <div className="min-w-0">
+          <div className="text-xs font-extrabold text-white">{title}</div>
+          <div className="text-[11px] text-[#94a3b8] mt-0.5">{description}</div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          onClick={() =>
+            setSetDraft((s) => ({
+              ...s,
+              [key]: invertTruth ? !Boolean(s[key]) : s[key] === false,
+            }))
+          }
+          className={`w-12 h-7 rounded-full p-1 transition-colors shrink-0 ${
+            enabled
+              ? invertTruth
+                ? 'bg-red-500'
+                : 'bg-[#2563eb]'
+              : 'bg-[#1a294d]'
+          }`}
+        >
+          <span
+            className={`block w-5 h-5 rounded-full bg-white transition-transform ${
+              enabled ? 'translate-x-5' : 'translate-x-0'
+            }`}
+          />
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <form onSubmit={onSaveAll} className="space-y-5">
+      {/* Header Strip with Persistent Save Action */}
+      <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-extrabold text-white">A-to-Z App Customization</h2>
+          <p className="text-xs text-[#94a3b8]">
+            Control branding, home layout, module switches, earn rewards, spin wheel, payouts, legal pages, and ads.
+          </p>
+        </div>
+        <button
+          type="submit"
+          className="h-10 px-4 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-xs font-extrabold text-white inline-flex items-center gap-2 shrink-0 whitespace-nowrap transition-colors shadow"
+        >
+          <Save className="w-4 h-4 shrink-0" />
+          <span>Save All Changes</span>
+        </button>
+      </div>
+
+      {/* Horizontal Sub-Tab Bar */}
+      <div className="flex gap-2 overflow-x-auto pb-1" role="tablist" aria-label="Customization areas">
+        {subTabs.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={subTab === item.id}
+            onClick={() => setSubTab(item.id)}
+            className={`h-10 px-3.5 rounded-xl border text-xs font-bold inline-flex items-center gap-2 shrink-0 whitespace-nowrap transition-colors ${
+              subTab === item.id
+                ? 'bg-[#2563eb] border-[#3b82f6] text-white shadow'
+                : 'bg-[#0b1530] border-[#1d315c] text-[#94a3b8] hover:text-white'
+            }`}
+          >
+            {item.icon}
+            <span>{item.label}</span>
+          </button>
+        ))}
+      </div>
+
+      {/* 1. BRAND & HOME */}
+      {subTab === 'brand' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+            <div className="lg:col-span-2 rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3.5">
+              <h3 className="text-sm font-extrabold text-white">Identity, Home &amp; Live Banners</h3>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    App Name
+                  </span>
+                  <input
+                    className="ag-input"
+                    value={setDraft.appName}
+                    onChange={(e) => setSetDraft((s) => ({ ...s, appName: e.target.value }))}
+                    placeholder="AG BATTLE"
+                  />
+                </div>
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    App Tagline
+                  </span>
+                  <input
+                    className="ag-input"
+                    value={setDraft.tagline || ''}
+                    onChange={(e) => setSetDraft((s) => ({ ...s, tagline: e.target.value }))}
+                    placeholder="PLAY · EARN · WIN"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Home Section Heading
+                  </span>
+                  <input
+                    className="ag-input"
+                    value={setDraft.homeSectionTitle || ''}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({ ...s, homeSectionTitle: e.target.value }))
+                    }
+                    placeholder="Featured Tournaments"
+                  />
+                </div>
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Primary Accent Color
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2 mt-1.5">
+                    {ACCENT_PRESETS.map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() => setSetDraft((s) => ({ ...s, accentColor: hex }))}
+                        className={`w-7 h-7 rounded-lg border-2 transition-transform ${
+                          (setDraft.accentColor || '#2f7bff').toLowerCase() === hex.toLowerCase()
+                            ? 'border-white scale-110'
+                            : 'border-transparent'
+                        }`}
+                        style={{ backgroundColor: hex }}
+                        aria-label={`Select color ${hex}`}
+                      />
+                    ))}
+                    <input
+                      type="color"
+                      value={setDraft.accentColor || '#2f7bff'}
+                      onChange={(e) => setSetDraft((s) => ({ ...s, accentColor: e.target.value }))}
+                      className="w-9 h-7 rounded cursor-pointer bg-transparent border border-[#22345c]"
+                      aria-label="Custom accent color"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Live Announcement Ticker (leave empty to hide)
+                </span>
+                <textarea
+                  rows={2}
+                  className="ag-input"
+                  value={setDraft.announcement}
+                  onChange={(e) => setSetDraft((s) => ({ ...s, announcement: e.target.value }))}
+                  placeholder="Write a live notice shown in player notifications & banners..."
+                />
+              </div>
+
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Maintenance Mode Screen Message
+                </span>
+                <input
+                  className="ag-input"
+                  value={setDraft.maintenanceMessage || ''}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({ ...s, maintenanceMessage: e.target.value }))
+                  }
+                  placeholder="Scheduled maintenance is in progress. Please check back soon."
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Home Carousel Promo Title
+                  </span>
+                  <input
+                    className="ag-input"
+                    value={setDraft.promoTitle || ''}
+                    onChange={(e) => setSetDraft((s) => ({ ...s, promoTitle: e.target.value }))}
+                    placeholder="JOIN AG BATTLE COMMUNITY"
+                  />
+                </div>
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Home Carousel Promo Subtitle
+                  </span>
+                  <input
+                    className="ag-input"
+                    value={setDraft.promoSubtitle || ''}
+                    onChange={(e) => setSetDraft((s) => ({ ...s, promoSubtitle: e.target.value }))}
+                    placeholder="Daily Free Fire custom rooms & instant payouts"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* App Logo & Home Promo Banner Uploads */}
+            <div className="space-y-4">
+              <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3 text-center">
+                <h3 className="text-sm font-extrabold text-white">App Logo</h3>
+                <img
+                  src={setDraft.logoUrl || DEFAULT_LOGO_URL}
+                  alt="App Logo"
+                  className="w-28 h-28 rounded-full object-cover mx-auto border-2 border-[#25407c]"
+                  referrerPolicy="no-referrer"
+                />
+                <input
+                  type="file"
+                  accept="image/*"
+                  disabled={savingPhoto === 'logo'}
+                  className="ag-input text-xs"
+                  onChange={(e) => void handleImageUpload('logoUrl', e.target.files?.[0], 480)}
+                />
+                {setDraft.logoUrl !== DEFAULT_LOGO_URL ? (
+                  <button
+                    type="button"
+                    className="ag-btn sm ghost"
+                    onClick={() => void handleRestoreImage('logoUrl')}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Restore Default Logo</span>
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+                <h3 className="text-sm font-extrabold text-white">Custom Home Promo Banner</h3>
+                {setDraft.promoBannerUrl ? (
+                  <img
+                    src={setDraft.promoBannerUrl}
+                    alt="Home Promo Banner"
+                    className="w-full h-24 rounded-xl object-cover border border-[#25407c]"
+                  />
+                ) : (
+                  <p className="text-[11px] text-[#94a3b8]">
+                    Optional wide banner shown in the Home hero carousel.
+                  </p>
+                )}
+                <input
+                  type="file"
+                  accept="image/*"
+                  disabled={savingPhoto === 'promo'}
+                  className="ag-input text-xs"
+                  onChange={(e) =>
+                    void handleImageUpload('promoBannerUrl', e.target.files?.[0], 960)
+                  }
+                />
+                {setDraft.promoBannerUrl ? (
+                  <button
+                    type="button"
+                    className="ag-btn sm ghost"
+                    onClick={() => void handleRestoreImage('promoBannerUrl')}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Remove Custom Promo Banner</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          {/* Tournament Modes Visibility Grid */}
+          <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-white">Home Tournament Modes</h3>
+                <p className="text-xs text-[#94a3b8]">
+                  Show or hide individual game modes on the player Home screen.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="text-xs font-bold text-[#38bdf8] hover:underline"
+                onClick={() => setSetDraft((s) => ({ ...s, hiddenModesCsv: '' }))}
+              >
+                Show All Modes
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5">
+              {FEATURED_CATEGORIES.map((mode) => {
+                const visible = !hiddenModes.has(mode);
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => handleToggleMode(mode)}
+                    className={`rounded-xl border px-3 py-2.5 text-left text-xs font-bold transition-colors flex items-center justify-between gap-2 ${
+                      visible
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                        : 'border-[#1d315c] bg-[#081024] text-slate-400'
+                    }`}
+                  >
+                    <span className="truncate">{mode}</span>
+                    <span className="text-[10px] uppercase">
+                      {visible ? 'Shown' : 'Hidden'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 2. MODULES (A-Z FEATURE SWITCHES) */}
+      {subTab === 'modules' && (
+        <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-4">
+          <div>
+            <h3 className="text-sm font-extrabold text-white">Feature &amp; Module Toggles (A–Z)</h3>
+            <p className="text-xs text-[#94a3b8]">
+              Turn any app feature or screen on or off instantly for all players. Click Save All Changes to publish.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {renderToggleRow(
+              'maintenance',
+              'Maintenance Mode',
+              'Blocks non-admin players with your custom maintenance screen message.',
+              true
+            )}
+            {renderToggleRow(
+              'registration',
+              'New Player Registration',
+              'Allow new players to create accounts via Email or Google.'
+            )}
+            {renderToggleRow(
+              'google',
+              'Google Sign-In Button',
+              'Show 1-tap Continue with Google on Sign-In and Sign-Up.'
+            )}
+            {renderToggleRow(
+              'earnEnabled',
+              'Earn Tab & Rewards Hub',
+              'Show the bottom Earn navigation tab and rewards dashboard.'
+            )}
+            {renderToggleRow(
+              'dailyTasksEnabled',
+              'Daily Tasks & Login Streak',
+              'Enable Daily Login streak and Daily Task check-in / match bonuses.'
+            )}
+            {renderToggleRow(
+              'spinEnabled',
+              'Spin & Win Lucky Wheel',
+              'Enable daily Spin & Win wheel on Home and Earn.'
+            )}
+            {renderToggleRow(
+              'watchAdsEnabled',
+              'Watch & Earn Coins',
+              'Enable rewarded Play Store ad previews for free coins.'
+            )}
+            {renderToggleRow(
+              'playAdsEnabled',
+              'Native Play Store Ad Banners',
+              'Show native Play Store promotional cards across Home, Earn & Wallet.'
+            )}
+            {renderToggleRow(
+              'leaderboardEnabled',
+              'Top Players Leaderboard',
+              'Show floating leaderboard trophy button and Top Players rankings.'
+            )}
+            {renderToggleRow(
+              'referralEnabled',
+              'Refer & Earn System',
+              'Allow players to invite friends and claim referral coin rewards.'
+            )}
+            {renderToggleRow(
+              'rulesCardEnabled',
+              'Home Rules Quick Card',
+              'Show Rules & Updates quick tile on the player Home dashboard.'
+            )}
+            {renderToggleRow(
+              'myContestsEnabled',
+              'Home My Contests Quick Card',
+              'Show My Contests quick tile on the player Home dashboard.'
+            )}
+            {renderToggleRow(
+              'upiPayoutEnabled',
+              'UPI Withdrawals',
+              'Enable ₹1,000 – ₹5,000 UPI withdrawal requests for Game Win Coins.'
+            )}
+            {renderToggleRow(
+              'redeemPayoutEnabled',
+              'Google Play Redeem Withdrawals',
+              'Enable ₹10 – ₹100 Google Play Redeem Code withdrawal requests.'
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 3. EARN & SPIN ECONOMY */}
+      {subTab === 'economy' && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-4">
+            <h3 className="text-sm font-extrabold text-white">Daily Tasks &amp; Watch Ads Economy</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Daily Login Coins (0–500)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={500}
+                  className="ag-input font-mono"
+                  value={setDraft.dailyLoginCoins ?? 5}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      dailyLoginCoins: Math.max(0, Math.min(500, Number(e.target.value) || 0)),
+                    }))
+                  }
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Daily Check-In Task Coins (0–500)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={500}
+                  className="ag-input font-mono"
+                  value={setDraft.dailyCheckInCoins ?? 5}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      dailyCheckInCoins: Math.max(0, Math.min(500, Number(e.target.value) || 0)),
+                    }))
+                  }
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Join Match Task Coins (0–500)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={500}
+                  className="ag-input font-mono"
+                  value={setDraft.joinTaskCoins ?? 10}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      joinTaskCoins: Math.max(0, Math.min(500, Number(e.target.value) || 0)),
+                    }))
+                  }
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Play Game Task Coins (0–500)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={500}
+                  className="ag-input font-mono"
+                  value={setDraft.playTaskCoins ?? 15}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      playTaskCoins: Math.max(0, Math.min(500, Number(e.target.value) || 0)),
+                    }))
+                  }
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Watch Single Ad Coins (0–500)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={500}
+                  className="ag-input font-mono"
+                  value={setDraft.watchAdCoins ?? 10}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      watchAdCoins: Math.max(0, Math.min(500, Number(e.target.value) || 0)),
+                    }))
+                  }
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Daily Watch Ads Limit (1–50)
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  className="ag-input font-mono"
+                  value={setDraft.watchAdsDailyLimit ?? 6}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      watchAdsDailyLimit: Math.max(1, Math.min(50, Number(e.target.value) || 1)),
+                    }))
+                  }
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Watch All Ads Bonus Coins (0–1000)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={1000}
+                  className="ag-input font-mono"
+                  value={setDraft.watchAdBonusCoins ?? 30}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      watchAdBonusCoins: Math.max(0, Math.min(1000, Number(e.target.value) || 0)),
+                    }))
+                  }
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Ad Preview Timer (Seconds, 3–30)
+                </span>
+                <input
+                  type="number"
+                  min={3}
+                  max={30}
+                  className="ag-input font-mono"
+                  value={setDraft.adDurationSeconds ?? 5}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      adDurationSeconds: Math.max(3, Math.min(30, Number(e.target.value) || 5)),
+                    }))
+                  }
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Daily Free Spins Limit (1–50)
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  className="ag-input font-mono"
+                  value={setDraft.spinsDailyLimit ?? 3}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      spinsDailyLimit: Math.max(1, Math.min(50, Number(e.target.value) || 1)),
+                    }))
+                  }
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-white">Spin &amp; Win Wheel Slices</h3>
+                <p className="text-xs text-[#94a3b8]">
+                  Enter exactly 8 comma-separated values using coin numbers (0–1000), <code className="text-sky-300">2x</code>, or <code className="text-sky-300">X</code>.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="text-xs font-bold text-[#38bdf8] hover:underline"
+                onClick={() =>
+                  setSetDraft((s) => ({
+                    ...s,
+                    spinSlicesCsv: DEFAULT_PUBLIC_SETTINGS.spinSlicesCsv,
+                  }))
+                }
+              >
+                Reset Wheel Defaults
+              </button>
+            </div>
+            <input
+              className="ag-input font-mono"
+              value={setDraft.spinSlicesCsv || '100,50,2x,30,5,20,X,10'}
+              onChange={(e) => setSetDraft((s) => ({ ...s, spinSlicesCsv: e.target.value }))}
+              placeholder="100,50,2x,30,5,20,X,10"
+            />
+            <div className="grid grid-cols-4 sm:grid-cols-8 gap-2">
+              {spinPreviewSlices.map((sl, idx) => (
+                <div
+                  key={`${sl.label}-${idx}`}
+                  className="rounded-xl border border-[#243c72] p-2.5 text-center"
+                  style={{ backgroundColor: sl.color }}
+                >
+                  <div className="text-[10px] text-white/75 font-bold">#{idx + 1}</div>
+                  <div className="text-sm font-extrabold text-white mt-0.5">{sl.label}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4. WALLET, WITHDRAWALS & METHOD PHOTOS */}
+      {subTab === 'wallet' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+              <h3 className="text-sm font-extrabold text-white">Wallet &amp; Coin Economy</h3>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Admin Receiving UPI ID (Top-ups)
+                </span>
+                <input
+                  className="ag-input font-mono"
+                  value={upiDraft}
+                  onChange={(e) => setUpiDraft(e.target.value)}
+                  placeholder="yourid@upi"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Deposit Coins per Rs. 1
+                  </span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    className="ag-input font-mono"
+                    value={setDraft.coinRate}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({ ...s, coinRate: Number(e.target.value) || 1 }))
+                    }
+                  />
+                </div>
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Withdraw Coins per Rs. 1 (120 = 1,200 𝐀𝐆 / ₹10)
+                  </span>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    className="ag-input font-mono"
+                    value={setDraft.withdrawCoinRate ?? DEFAULT_WITHDRAW_COIN_RATE}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({
+                        ...s,
+                        withdrawCoinRate: Math.max(
+                          1,
+                          Number(e.target.value) || DEFAULT_WITHDRAW_COIN_RATE
+                        ),
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Min Top-up (Rs.)
+                  </span>
+                  <input
+                    type="number"
+                    className="ag-input font-mono"
+                    value={setDraft.minTopup}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({ ...s, minTopup: Number(e.target.value) || 10 }))
+                    }
+                  />
+                </div>
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Quick Top-up Presets (Rs., CSV)
+                  </span>
+                  <input
+                    className="ag-input font-mono"
+                    value={setDraft.quickTopupPresets || '20,50,100,200,500'}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({ ...s, quickTopupPresets: e.target.value }))
+                    }
+                    placeholder="20,50,100,200,500"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    New Player Referral Bonus
+                  </span>
+                  <input
+                    type="number"
+                    className="ag-input font-mono"
+                    value={setDraft.refUser}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({ ...s, refUser: Number(e.target.value) || 0 }))
+                    }
+                  />
+                </div>
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Referrer Bonus
+                  </span>
+                  <input
+                    type="number"
+                    className="ag-input font-mono"
+                    value={setDraft.refRef}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({ ...s, refRef: Number(e.target.value) || 0 }))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Withdrawal Methods, Tiers & Notice */}
+            <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+              <h3 className="text-sm font-extrabold text-white">Withdrawal Methods, Tiers &amp; Notice</h3>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    UPI Payouts
+                  </span>
+                  <select
+                    className="ag-input"
+                    value={setDraft.upiPayoutEnabled !== false ? '1' : '0'}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({ ...s, upiPayoutEnabled: e.target.value === '1' }))
+                    }
+                  >
+                    <option value="1">Enabled</option>
+                    <option value="0">Paused</option>
+                  </select>
+                </div>
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Google Play Redeem
+                  </span>
+                  <select
+                    className="ag-input"
+                    value={setDraft.redeemPayoutEnabled !== false ? '1' : '0'}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({ ...s, redeemPayoutEnabled: e.target.value === '1' }))
+                    }
+                  >
+                    <option value="1">Enabled</option>
+                    <option value="0">Paused</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  UPI Tiers (INR:Coins, e.g. 1000:120000,2000:240000)
+                </span>
+                <input
+                  className="ag-input font-mono text-xs"
+                  value={setDraft.upiWithdrawTiers ?? DEFAULT_UPI_TIERS}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({ ...s, upiWithdrawTiers: e.target.value }))
+                  }
+                  placeholder={DEFAULT_UPI_TIERS}
+                />
+              </div>
+
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Redeem Tiers (INR:Coins, e.g. 10:1200,30:3600,50:6000,100:12000)
+                </span>
+                <input
+                  className="ag-input font-mono text-xs"
+                  value={setDraft.redeemWithdrawTiers ?? DEFAULT_REDEEM_TIERS}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({ ...s, redeemWithdrawTiers: e.target.value }))
+                  }
+                  placeholder={DEFAULT_REDEEM_TIERS}
+                />
+              </div>
+
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Withdrawal Screen Info Notice
+                </span>
+                <textarea
+                  rows={2}
+                  className="ag-input text-xs"
+                  value={setDraft.withdrawNoticeText || ''}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({ ...s, withdrawNoticeText: e.target.value }))
+                  }
+                  placeholder="Only Game Win Coins won in tournaments can be withdrawn."
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Distinct UPI Photo & Google Play Redeem Code Photo Uploads */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">UPI Section Photo</h3>
+                  <p className="text-xs text-[#94a3b8]">Shown on every UPI Payout option row</p>
+                </div>
+                <UpiMethodPhoto src={setDraft.upiLogoUrl} size="lg" />
+              </div>
+              <input
+                type="file"
+                accept="image/*"
+                disabled={savingPhoto === 'upi'}
+                className="ag-input text-xs"
+                onChange={(e) => void handleImageUpload('upiLogoUrl', e.target.files?.[0], 320)}
+              />
+              {setDraft.upiLogoUrl ? (
+                <button
+                  type="button"
+                  className="ag-btn sm ghost"
+                  onClick={() => void handleRestoreImage('upiLogoUrl')}
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Use Built-in UPI Photo</span>
+                </button>
+              ) : null}
+            </div>
+
+            <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">Redeem Code Section Photo</h3>
+                  <p className="text-xs text-[#94a3b8]">
+                    Shown on every Google Play Redeem Code option row
+                  </p>
+                </div>
+                <RedeemCodePhoto src={setDraft.redeemLogoUrl} size="lg" />
+              </div>
+              <input
+                type="file"
+                accept="image/*"
+                disabled={savingPhoto === 'redeem'}
+                className="ag-input text-xs"
+                onChange={(e) => void handleImageUpload('redeemLogoUrl', e.target.files?.[0], 320)}
+              />
+              {setDraft.redeemLogoUrl ? (
+                <button
+                  type="button"
+                  className="ag-btn sm ghost"
+                  onClick={() => void handleRestoreImage('redeemLogoUrl')}
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Use Built-in Redeem Photo</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 5. SUPPORT & SOCIAL LINKS */}
+      {subTab === 'support' && (
+        <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div>
+            <span className="ag-lbl" style={{ marginTop: 0 }}>
+              Official Support Email
+            </span>
+            <input
+              className="ag-input font-mono"
+              value={setDraft.supportEmail || ''}
+              onChange={(e) => setSetDraft((s) => ({ ...s, supportEmail: e.target.value }))}
+              placeholder={DEFAULT_SUPPORT_EMAIL}
+            />
+          </div>
+          <div>
+            <span className="ag-lbl" style={{ marginTop: 0 }}>
+              WhatsApp Display Label / Number
+            </span>
+            <input
+              className="ag-input"
+              value={setDraft.whatsappNumber || ''}
+              onChange={(e) => setSetDraft((s) => ({ ...s, whatsappNumber: e.target.value }))}
+              placeholder="WhatsApp Official Channel or +91..."
+            />
+          </div>
+          <div>
+            <span className="ag-lbl" style={{ marginTop: 0 }}>
+              WhatsApp Channel URL
+            </span>
+            <input
+              className="ag-input font-mono"
+              value={setDraft.whatsappUrl || ''}
+              onChange={(e) => setSetDraft((s) => ({ ...s, whatsappUrl: e.target.value }))}
+              placeholder={DEFAULT_WHATSAPP_CHANNEL_URL}
+            />
+          </div>
+          <div>
+            <span className="ag-lbl" style={{ marginTop: 0 }}>
+              Telegram Support Handle
+            </span>
+            <input
+              className="ag-input font-mono"
+              value={setDraft.telegramHandle || ''}
+              onChange={(e) => setSetDraft((s) => ({ ...s, telegramHandle: e.target.value }))}
+              placeholder={DEFAULT_TELEGRAM_HANDLE}
+            />
+          </div>
+          <div>
+            <span className="ag-lbl" style={{ marginTop: 0 }}>
+              Telegram Support URL
+            </span>
+            <input
+              className="ag-input font-mono"
+              value={setDraft.telegramUrl || ''}
+              onChange={(e) => setSetDraft((s) => ({ ...s, telegramUrl: e.target.value }))}
+              placeholder={DEFAULT_TELEGRAM_URL}
+            />
+          </div>
+          <div>
+            <span className="ag-lbl" style={{ marginTop: 0 }}>
+              Official Instagram URL
+            </span>
+            <input
+              className="ag-input font-mono"
+              value={setDraft.instagramUrl || ''}
+              onChange={(e) => setSetDraft((s) => ({ ...s, instagramUrl: e.target.value }))}
+              placeholder={DEFAULT_INSTAGRAM_URL}
+            />
+          </div>
+          <div>
+            <span className="ag-lbl" style={{ marginTop: 0 }}>
+              Official Website URL
+            </span>
+            <input
+              className="ag-input font-mono"
+              value={setDraft.websiteUrl || ''}
+              onChange={(e) => setSetDraft((s) => ({ ...s, websiteUrl: e.target.value }))}
+              placeholder="https://agbattle.app"
+            />
+          </div>
+          <div>
+            <span className="ag-lbl" style={{ marginTop: 0 }}>
+              YouTube Channel URL (optional)
+            </span>
+            <input
+              className="ag-input font-mono"
+              value={setDraft.youtubeUrl || ''}
+              onChange={(e) => setSetDraft((s) => ({ ...s, youtubeUrl: e.target.value }))}
+              placeholder="https://youtube.com/@..."
+            />
+          </div>
+        </div>
+      )}
+
+      {/* 6. PAGES, RULES & ADS */}
+      {subTab === 'pages' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-white">Tournament Rules</h3>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSetDraft((s) => ({ ...s, rulesText: DEFAULT_TOURNAMENT_RULES }))
+                  }
+                  className="text-xs font-bold text-[#38bdf8] hover:underline whitespace-nowrap"
+                >
+                  Reset Official Rules
+                </button>
+              </div>
+              <textarea
+                rows={6}
+                className="ag-input text-xs"
+                value={setDraft.rulesText ?? DEFAULT_TOURNAMENT_RULES}
+                onChange={(e) => setSetDraft((s) => ({ ...s, rulesText: e.target.value }))}
+              />
+
+              <div className="flex items-center justify-between pt-1">
+                <h3 className="text-sm font-extrabold text-white">Contact Us Page</h3>
+                <button
+                  type="button"
+                  onClick={() => setSetDraft((s) => ({ ...s, contactText: DEFAULT_CONTACT_TEXT }))}
+                  className="text-xs font-bold text-[#38bdf8] hover:underline whitespace-nowrap"
+                >
+                  Reset Contact Us
+                </button>
+              </div>
+              <textarea
+                rows={6}
+                className="ag-input text-xs"
+                value={setDraft.contactText ?? DEFAULT_CONTACT_TEXT}
+                onChange={(e) => setSetDraft((s) => ({ ...s, contactText: e.target.value }))}
+              />
+
+              <div className="flex items-center justify-between pt-1">
+                <h3 className="text-sm font-extrabold text-white">About AG BATTLE Page</h3>
+                <button
+                  type="button"
+                  onClick={() => setSetDraft((s) => ({ ...s, aboutText: DEFAULT_ABOUT_TEXT }))}
+                  className="text-xs font-bold text-[#38bdf8] hover:underline whitespace-nowrap"
+                >
+                  Reset About Us
+                </button>
+              </div>
+              <textarea
+                rows={6}
+                className="ag-input text-xs"
+                value={setDraft.aboutText ?? DEFAULT_ABOUT_TEXT}
+                onChange={(e) => setSetDraft((s) => ({ ...s, aboutText: e.target.value }))}
+              />
+            </div>
+
+            <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-white">FAQ Content</h3>
+                <button
+                  type="button"
+                  onClick={() => setSetDraft((s) => ({ ...s, faqText: DEFAULT_FAQ_TEXT }))}
+                  className="text-xs font-bold text-[#38bdf8] hover:underline whitespace-nowrap"
+                >
+                  Reset FAQ
+                </button>
+              </div>
+              <textarea
+                rows={6}
+                className="ag-input text-xs"
+                value={setDraft.faqText ?? DEFAULT_FAQ_TEXT}
+                onChange={(e) => setSetDraft((s) => ({ ...s, faqText: e.target.value }))}
+              />
+
+              <div className="flex items-center justify-between pt-1">
+                <h3 className="text-sm font-extrabold text-white">Privacy Policy</h3>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSetDraft((s) => ({ ...s, privacyText: DEFAULT_PRIVACY_POLICY }))
+                  }
+                  className="text-xs font-bold text-[#38bdf8] hover:underline whitespace-nowrap"
+                >
+                  Reset Privacy
+                </button>
+              </div>
+              <textarea
+                rows={6}
+                className="ag-input text-xs"
+                value={setDraft.privacyText ?? DEFAULT_PRIVACY_POLICY}
+                onChange={(e) => setSetDraft((s) => ({ ...s, privacyText: e.target.value }))}
+              />
+
+              <div className="flex items-center justify-between pt-1">
+                <h3 className="text-sm font-extrabold text-white">Terms &amp; Conditions</h3>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSetDraft((s) => ({ ...s, termsText: DEFAULT_TERMS_CONDITIONS }))
+                  }
+                  className="text-xs font-bold text-[#38bdf8] hover:underline whitespace-nowrap"
+                >
+                  Reset Terms
+                </button>
+              </div>
+              <textarea
+                rows={5}
+                className="ag-input text-xs"
+                value={setDraft.termsText ?? DEFAULT_TERMS_CONDITIONS}
+                onChange={(e) => setSetDraft((s) => ({ ...s, termsText: e.target.value }))}
+              />
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <div>
+              <span className="ag-lbl" style={{ marginTop: 0 }}>
+                Google Play Store Native Ads
+              </span>
+              <select
+                className="ag-input"
+                value={setDraft.playAdsEnabled !== false ? '1' : '0'}
+                onChange={(e) =>
+                  setSetDraft((s) => ({ ...s, playAdsEnabled: e.target.value === '1' }))
+                }
+              >
+                <option value="1">Enabled (Banners + Watch Join + Watch &amp; Earn)</option>
+                <option value="0">Disabled</option>
+              </select>
+            </div>
+            <div>
+              <span className="ag-lbl" style={{ marginTop: 0 }}>
+                Custom Play Store Ad Title (optional)
+              </span>
+              <input
+                className="ag-input"
+                value={setDraft.customPlayAdTitle || ''}
+                onChange={(e) => setSetDraft((s) => ({ ...s, customPlayAdTitle: e.target.value }))}
+                placeholder="e.g. Free Fire MAX"
+              />
+            </div>
+            <div>
+              <span className="ag-lbl" style={{ marginTop: 0 }}>
+                Custom Play Store Ad URL (optional)
+              </span>
+              <input
+                className="ag-input font-mono"
+                value={setDraft.customPlayAdUrl || ''}
+                onChange={(e) => setSetDraft((s) => ({ ...s, customPlayAdUrl: e.target.value }))}
+                placeholder="https://play.google.com/store/apps/details?id=..."
+              />
+            </div>
+            <div>
+              <span className="ag-lbl" style={{ marginTop: 0 }}>
+                Custom Play Store Ad Tagline (optional)
+              </span>
+              <input
+                className="ag-input"
+                value={setDraft.customPlayAdSubtitle || ''}
+                onChange={(e) =>
+                  setSetDraft((s) => ({ ...s, customPlayAdSubtitle: e.target.value }))
+                }
+                placeholder="Install & play official tournaments"
+              />
+            </div>
+            <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-1">
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Custom Advertiser Icon URL (optional)
+                </span>
+                <input
+                  className="ag-input font-mono text-xs"
+                  value={setDraft.customPlayAdLogoUrl || ''}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({ ...s, customPlayAdLogoUrl: e.target.value }))
+                  }
+                  placeholder="https://... (never uses AG BATTLE logo)"
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Upload Advertiser Icon (optional)
+                </span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  disabled={savingPhoto === 'ad'}
+                  className="ag-input text-xs"
+                  onChange={(e) =>
+                    void handleImageUpload('customPlayAdLogoUrl', e.target.files?.[0], 256)
+                  }
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 7. SYSTEM & BACKUPS */}
+      {subTab === 'system' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+            <h3 className="text-sm font-extrabold text-white">App Access &amp; Security</h3>
+            <div className="rounded-xl border border-[#1d315c] bg-[#081024] p-3.5 flex items-center gap-3">
+              <ShieldCheck className="w-5 h-5 text-[#38bdf8] shrink-0" />
+              <div>
+                <p className="text-xs font-extrabold text-white">Verified Administrator Session</p>
+                <p className="text-[11px] text-[#94a3b8]">
+                  Protected access control is active. Administrator identity is never exposed publicly.
+                </p>
+              </div>
+            </div>
+            <button type="button" className="ag-btn" onClick={onExportJson}>
+              Download JSON Backup
+            </button>
+          </div>
+
+          <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+            <h3 className="text-sm font-extrabold text-white">Presets &amp; Quick Actions</h3>
+            <button
+              type="button"
+              className="ag-btn ghost"
+              onClick={async () => {
+                await seedSampleTournaments();
+                showToast('Added 3 sample tournaments');
+              }}
+            >
+              Add Sample Tournaments
+            </button>
+            <button
+              type="button"
+              className="ag-btn ghost"
+              onClick={() => {
+                setSetDraft((prev) => ({
+                  ...DEFAULT_PUBLIC_SETTINGS,
+                  logoUrl: prev.logoUrl || DEFAULT_LOGO_URL,
+                }));
+                showToast('Loaded default presets into form — click Save All Changes to apply');
+              }}
+            >
+              Reset All Settings to Factory Defaults
+            </button>
+          </div>
+        </div>
+      )}
+    </form>
+  );
+}
