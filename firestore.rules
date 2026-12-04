@@ -653,12 +653,7 @@ service cloud.firestore {
       allow create: if isValidId(withdrawalId) && isSignedIn() && isValidWithdrawal(incoming())
         && incoming().userId == request.auth.uid
         && incoming().status == 'pending'
-        && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && (!('banned' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.banned == false)
-        && 'winningCoins' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningCoins >= incoming().coinsRequested
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coins >= incoming().coinsRequested;
+        && incoming().createdAt == request.time;
       allow update: if isAdmin() && isValidId(withdrawalId)
         && existing().status == 'pending'
         && incoming().status in ['approved', 'rejected']

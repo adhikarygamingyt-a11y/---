@@ -1,3 +1,4 @@
+import { getAnalytics, isSupported } from 'firebase/analytics';
 import { initializeApp } from 'firebase/app';
 import {
   FacebookAuthProvider,
@@ -5,7 +6,7 @@ import {
   GoogleAuthProvider,
   OAuthProvider,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { doc, getDocFromServer, initializeFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 export const ADMIN_EMAIL = 'adhikarygamingyt@gmail.com';
@@ -13,8 +14,21 @@ export const DEFAULT_LOGO_URL =
   '/assets/aistudio/file_000000005a6081f5a78b367b744c2d17_96617be5.png';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const customDbId =
+  firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
+    ? firebaseConfig.firestoreDatabaseId
+    : undefined;
+export const db = customDbId
+  ? initializeFirestore(app, { experimentalAutoDetectLongPolling: true }, customDbId)
+  : initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
 export const auth = getAuth(app);
+void isSupported()
+  .then((supported) => {
+    if (supported && firebaseConfig.measurementId) {
+      getAnalytics(app);
+    }
+  })
+  .catch(() => {});
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 export const facebookProvider = new FacebookAuthProvider();

@@ -237,6 +237,10 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
         } catch {
           // Keep plain message
         }
+        if (msg.toLowerCase().includes('client is offline')) {
+          msg =
+            'Firestore database (default) was not found or is offline in your Firebase project. Open Firebase Console → Build → Firestore Database → Create database, publish Rules, then tap Retry.';
+        }
         setAuthError(msg);
         showToast(msg);
       } finally {

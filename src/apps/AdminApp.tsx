@@ -9,7 +9,9 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowLeft,
+  Award,
   CreditCard,
+  Download,
   ExternalLink,
   Image as ImageIcon,
   LayoutDashboard,
@@ -82,7 +84,7 @@ import {
 } from '../types/ag';
 import { formatFirestoreTime, modeToBannerId, readCompressedImage } from '../utils/imageUtils';
 
-type AdminTab = 'dash' | 'tour' | 'pay' | 'users' | 'ann' | 'ban' | 'set';
+type AdminTab = 'dash' | 'tour' | 'results' | 'pay' | 'users' | 'ann' | 'ban' | 'set';
 type PayFilter = 'pending' | 'approved' | 'rejected' | 'all';
 
 interface AdminAppProps {
@@ -616,6 +618,53 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
     showToast('Backup downloaded');
   };
 
+  const handleExportPlayersCsv = () => {
+    const escapeCsv = (val: unknown) => {
+      const str = String(val ?? '');
+      return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+    };
+    const headers = [
+      'IGN',
+      'Name',
+      'Email',
+      'Free Fire UID',
+      'Total Coins',
+      'Winning Coins',
+      'Matches Played',
+      'Total Kills',
+      'Rewards Earned',
+      'Status',
+    ];
+    const rows = players.map((p) => [
+      p.ign,
+      p.name,
+      p.email,
+      p.ffuid || '',
+      p.coins,
+      Math.min(p.coins, Number(p.winningCoins) || 0),
+      p.matchesPlayed || 0,
+      p.totalKills || 0,
+      p.rewardsEarned || 0,
+      p.banned ? 'Banned' : 'Active',
+    ]);
+    const csvContent = [headers, ...rows]
+      .map((row) => row.map(escapeCsv).join(','))
+      .join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ag-battle-players-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${players.length} players to CSV`);
+  };
+
+  const completedTournaments = useMemo(
+    () => tournaments.filter((t) => t.status === 'done'),
+    [tournaments]
+  );
+
   const nonAdminPlayers = useMemo(
     () => players.filter((p) => !isAdminEmail(p.email)),
     [players]
@@ -796,6 +845,12 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
   }[] = [
     { id: 'dash', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
     { id: 'tour', label: 'Tournaments', icon: <Trophy className="w-4 h-4 shrink-0" /> },
+    {
+      id: 'results',
+      label: 'Results',
+      icon: <Award className="w-4 h-4 shrink-0" />,
+      badge: completedTournaments.length,
+    },
     {
       id: 'pay',
       label: 'Payments',
@@ -1439,6 +1494,157 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
           </main>
         )}
 
+        {/* COMPLETED TOURNAMENT RESULTS TAB */}
+        {atab === 'results' && (
+          <main className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="ag-card">
+                <p className="text-[11px] uppercase tracking-wider text-[#7d8db0] font-bold">
+                  Completed Matches
+                </p>
+                <p className="text-2xl font-extrabold text-white mt-1 tabular-nums">
+                  {completedTournaments.length}
+                </p>
+              </div>
+              <div className="ag-card">
+                <p className="text-[11px] uppercase tracking-wider text-[#7d8db0] font-bold">
+                  Total Prize Money Distributed
+                </p>
+                <p className="text-2xl font-extrabold text-emerald-400 mt-1 tabular-nums">
+                  {completedTournaments
+                    .reduce((sum, t) => sum + (Number(t.prize) || 0), 0)
+                    .toLocaleString('en-IN')}{' '}
+                  𝐀𝐆
+                </p>
+              </div>
+              <div className="ag-card">
+                <p className="text-[11px] uppercase tracking-wider text-[#7d8db0] font-bold">
+                  Total Participants
+                </p>
+                <p className="text-2xl font-extrabold text-[#38bdf8] mt-1 tabular-nums">
+                  {completedTournaments.reduce(
+                    (sum, t) => sum + (Number(t.filledSlots) || 0),
+                    0
+                  )}
+                </p>
+              </div>
+            </div>
+
+            {completedTournaments.length > 0 ? (
+              <div className="ag-cols">
+                {completedTournaments.map((t) => {
+                  const slotsList = slotsByTournament[t.id] || [];
+                  const winnerProfile = players.find((p) => p.uid === t.winnerUid);
+                  const topParticipants = [...slotsList]
+                    .map((s) => ({
+                      slot: s,
+                      player: players.find((p) => p.uid === s.userId),
+                      isWinner: s.userId === t.winnerUid,
+                    }))
+                    .sort((a, b) => {
+                      if (a.isWinner !== b.isWinner) return a.isWinner ? -1 : 1;
+                      return (b.player?.rewardsEarned || 0) - (a.player?.rewardsEarned || 0);
+                    })
+                    .slice(0, 5);
+
+                  return (
+                    <div key={`res_${t.id}`} className="ag-card space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-400">
+                            Completed · {t.mode}
+                          </span>
+                          <h3 className="text-base font-extrabold text-white mt-0.5">
+                            {t.title}
+                          </h3>
+                          <p className="text-xs text-[#7d8db0]">
+                            {t.map} · {t.time} · {t.filledSlots}/{t.slots} Players
+                          </p>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-xs font-extrabold text-emerald-400 tabular-nums shrink-0">
+                          {Number(t.prize || 0).toLocaleString('en-IN')} 𝐀𝐆 Prize
+                        </span>
+                      </div>
+
+                      <div className="rounded-xl border border-[#203668] bg-[#081129] p-3">
+                        <p className="text-[10px] uppercase tracking-wider font-bold text-[#7d8db0]">
+                          Match Champion &amp; Payout
+                        </p>
+                        <div className="flex items-center justify-between gap-2 mt-1">
+                          <div className="min-w-0">
+                            <p className="text-sm font-extrabold text-[#facc15] truncate">
+                              {t.winnerIgn || winnerProfile?.ign || 'Winner Pending'}
+                            </p>
+                            <p className="text-[11px] text-[#7d8db0] font-mono truncate">
+                              {winnerProfile?.email || 'No winner assigned yet'}
+                            </p>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <p className="text-xs font-extrabold text-emerald-400 tabular-nums">
+                              +{t.prize} 𝐀𝐆 Pool
+                            </p>
+                            {t.perKill ? (
+                              <p className="text-[10.5px] text-[#38bdf8] tabular-nums">
+                                +{t.perKill} 𝐀𝐆 / kill
+                              </p>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider font-bold text-[#7d8db0] mb-1.5">
+                          Top Players ({slotsList.length} joined)
+                        </p>
+                        {topParticipants.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {topParticipants.map(({ slot, player, isWinner }, idx) => (
+                              <div
+                                key={slot.id}
+                                className="flex items-center justify-between gap-2 rounded-lg bg-[#070e22] border border-[#192b56] px-2.5 py-1.5 text-xs"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className={`w-5 h-5 rounded-md flex items-center justify-center text-[10px] font-extrabold shrink-0 ${
+                                      isWinner || idx === 0
+                                        ? 'bg-amber-500/20 text-[#facc15]'
+                                        : 'bg-[#122046] text-[#94a3b8]'
+                                    }`}
+                                  >
+                                    #{idx + 1}
+                                  </span>
+                                  <span className="font-bold text-white truncate">{slot.ign}</span>
+                                  {isWinner ? (
+                                    <span className="text-[10px] font-extrabold text-emerald-400">
+                                      WINNER
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <span className="font-mono text-[11px] text-[#7d8db0] shrink-0">
+                                  Slot {slot.slot} · {player?.totalKills || 0} Kills
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-[#64748b]">No slot records for this match.</p>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="ag-card">
+                <p className="text-[13px] text-[#7d8db0]">
+                  No completed tournaments yet. Use &ldquo;Pay winner&rdquo; or mark a tournament
+                  as Completed to view detailed results here.
+                </p>
+              </div>
+            )}
+          </main>
+        )}
+
         {/* PAYMENTS & WITHDRAWALS TAB */}
         {atab === 'pay' && (
           <main className="space-y-4">
@@ -1647,12 +1853,22 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
         {/* PLAYERS TAB */}
         {atab === 'users' && (
           <main>
-            <input
-              className="ag-input max-w-[540px]"
-              placeholder="Search name, IGN, email or UID"
-              value={userQuery}
-              onChange={(e) => setUserQuery(e.target.value)}
-            />
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <input
+                className="ag-input max-w-[540px] flex-1"
+                placeholder="Search name, IGN, email or UID"
+                value={userQuery}
+                onChange={(e) => setUserQuery(e.target.value)}
+              />
+              <button
+                type="button"
+                onClick={handleExportPlayersCsv}
+                className="h-10 px-3.5 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-xs font-extrabold text-white inline-flex items-center gap-2 shrink-0 whitespace-nowrap"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>Download CSV ({players.length})</span>
+              </button>
+            </div>
             <p className="text-[12.5px] text-[#7d8db0] my-2">
               {filteredPlayers.length} of {players.length} players
             </p>
