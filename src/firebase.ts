@@ -13,7 +13,7 @@ export const ADMIN_EMAIL = 'adhikarygamingyt@gmail.com';
 export const DEFAULT_LOGO_URL =
   '/assets/aistudio/file_000000005a6081f5a78b367b744c2d17_96617be5.png';
 
-const app = initializeApp(firebaseConfig);
+export const app = initializeApp(firebaseConfig);
 const customDbId =
   firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
     ? firebaseConfig.firestoreDatabaseId

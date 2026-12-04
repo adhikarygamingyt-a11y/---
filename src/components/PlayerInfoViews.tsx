@@ -1,6 +1,9 @@
 import {
   AlertCircle,
   ArrowLeft,
+  Bell,
+  BellRing,
+  CheckCircle2,
   ChevronRight,
   Copy,
   Gamepad2,
@@ -14,12 +17,14 @@ import {
   Send,
   Share2,
   ShieldCheck,
+  Ticket,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { ADMIN_EMAIL } from '../firebase';
+import { ADMIN_EMAIL, DEFAULT_LOGO_URL } from '../firebase';
+import { submitSupportTicket } from '../services/adminManagementService';
 import {
   DEFAULT_ABOUT_TEXT,
   DEFAULT_CONTACT_TEXT,
@@ -36,11 +41,15 @@ import {
   extractInstagramHandle,
   normalizeInstagramUrl,
 } from '../services/agBattleService';
+import { isNotificationRelevantToUser } from '../services/pushNotificationService';
 import {
   AnnouncementItem,
+  AppNotification,
   LeaderboardEntry,
   PublicSettings,
   ReferralClaim,
+  SupportTicket,
+  SupportTicketCategory,
   UserProfile,
 } from '../types/ag';
 import { formatFirestoreTime } from '../utils/imageUtils';
@@ -68,13 +77,47 @@ function hydrateContactText(raw: string, pubSet: PublicSettings): string {
 /* ==================== 1. SUPPORT CENTER VIEW ==================== */
 export function SupportCenterView({
   pubSet,
+  profile,
+  myTickets = [],
   onBack,
   onCopy,
+  showToast,
 }: {
   pubSet: PublicSettings;
+  profile?: UserProfile;
+  myTickets?: SupportTicket[];
   onBack: () => void;
   onCopy: (text: string, label: string) => void;
+  showToast?: (msg: string) => void;
 }) {
+  const [ticketCategory, setTicketCategory] = useState<SupportTicketCategory>('tournament');
+  const [ticketSubject, setTicketSubject] = useState('');
+  const [ticketDescription, setTicketDescription] = useState('');
+  const [reportedIgn, setReportedIgn] = useState('');
+  const [submittingTicket, setSubmittingTicket] = useState(false);
+
+  const handleSubmitTicket = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profile) return;
+    setSubmittingTicket(true);
+    try {
+      await submitSupportTicket(profile, {
+        category: ticketCategory,
+        subject: ticketSubject,
+        description: ticketDescription,
+        reportedIgnOrUid: ticketCategory === 'cheat_report' ? reportedIgn : undefined,
+      });
+      setTicketSubject('');
+      setTicketDescription('');
+      setReportedIgn('');
+      showToast?.('Support ticket submitted! Our team will reply shortly.');
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Could not submit ticket');
+    } finally {
+      setSubmittingTicket(false);
+    }
+  };
+
   const supportEmail = resolveSupportEmail(pubSet);
   const telegramHandle = pubSet.telegramHandle || DEFAULT_TELEGRAM_HANDLE;
   const telegramUrl = pubSet.telegramUrl || DEFAULT_TELEGRAM_URL;
@@ -223,6 +266,102 @@ export function SupportCenterView({
             </a>
           ) : null}
         </div>
+
+        {/* Submit Support Ticket / Report Cheater */}
+        {profile ? (
+          <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-sm space-y-3">
+            <div className="flex items-center gap-2">
+              <Ticket className="w-4 h-4 text-violet-600" />
+              <h2 className="text-sm font-extrabold text-slate-900">
+                Submit Support Ticket / Report Player
+              </h2>
+            </div>
+
+            <form onSubmit={handleSubmitTicket} className="space-y-2.5">
+              <select
+                value={ticketCategory}
+                onChange={(e) => setTicketCategory(e.target.value as SupportTicketCategory)}
+                className="w-full h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-800 outline-none"
+              >
+                <option value="tournament">Tournament / Match Issue</option>
+                <option value="payment">Payment / Deposit / Withdrawal</option>
+                <option value="cheat_report">Report Hacker / Cheater / Teaming</option>
+                <option value="account">Account / UID / Suspension Help</option>
+                <option value="other">Other Question</option>
+              </select>
+
+              {ticketCategory === 'cheat_report' ? (
+                <input
+                  value={reportedIgn}
+                  onChange={(e) => setReportedIgn(e.target.value)}
+                  placeholder="Suspect Player IGN or Free Fire UID"
+                  className="w-full h-10 rounded-xl border border-rose-200 bg-rose-50/40 px-3 text-xs text-slate-900 outline-none"
+                />
+              ) : null}
+
+              <input
+                value={ticketSubject}
+                onChange={(e) => setTicketSubject(e.target.value)}
+                placeholder="Subject (e.g. Match #1248 prize or UTR pending)"
+                className="w-full h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 outline-none"
+              />
+
+              <textarea
+                rows={3}
+                value={ticketDescription}
+                onChange={(e) => setTicketDescription(e.target.value)}
+                placeholder="Describe details clearly (match time, UTR, or POV/proof link)..."
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-900 outline-none"
+              />
+
+              <button
+                type="submit"
+                disabled={submittingTicket}
+                className="w-full h-10 rounded-xl bg-violet-600 hover:bg-violet-700 text-xs font-extrabold text-white transition-colors"
+              >
+                {submittingTicket ? 'Submitting Ticket...' : 'Submit Support Ticket'}
+              </button>
+            </form>
+
+            {myTickets.length > 0 ? (
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                  My Tickets ({myTickets.length})
+                </p>
+                {myTickets.map((t) => (
+                  <div
+                    key={t.id}
+                    className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-extrabold text-slate-900 truncate">{t.subject}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase ${
+                          t.status === 'resolved'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : t.status === 'rejected'
+                            ? 'bg-red-100 text-red-700'
+                            : 'bg-amber-100 text-amber-700'
+                        }`}
+                      >
+                        {t.status}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 whitespace-pre-line">{t.description}</p>
+                    {t.replyText ? (
+                      <div className="mt-1.5 rounded-lg bg-violet-50 border border-violet-200 p-2 text-[11px] text-violet-950">
+                        <b className="block text-[10px] uppercase tracking-wider text-violet-700">
+                          Admin Reply
+                        </b>
+                        {t.replyText}
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* Full Official Contact Us Guide */}
         <div className="rounded-2xl bg-white border border-slate-200/80 p-4 shadow-sm space-y-3">
@@ -649,13 +788,25 @@ export function LeaderboardView({
   );
 }
 
-/* ==================== 4. ANNOUNCEMENT FULL SCREEN VIEW ==================== */
+/* ==================== 4. ANNOUNCEMENT & NOTIFICATIONS INBOX VIEW ==================== */
 export function AnnouncementsView({
   announcements,
+  notifications = [],
+  profile,
+  hasAnyRegistration = false,
+  pushPermission = 'default',
+  onEnablePush,
+  onTestPush,
   pubSet,
   onBack,
 }: {
   announcements: AnnouncementItem[];
+  notifications?: AppNotification[];
+  profile?: UserProfile;
+  hasAnyRegistration?: boolean;
+  pushPermission?: NotificationPermission | 'unsupported';
+  onEnablePush?: () => void;
+  onTestPush?: () => void;
   pubSet: PublicSettings;
   onBack: () => void;
 }) {
@@ -666,6 +817,13 @@ export function AnnouncementsView({
     body: string;
     timeLabel: string;
   } | null>(null);
+
+  const logoSrc = pubSet.logoUrl || DEFAULT_LOGO_URL;
+
+  const relevantNotifs = useMemo(() => {
+    if (!profile) return notifications;
+    return notifications.filter((n) => isNotificationRelevantToUser(n, profile, hasAnyRegistration));
+  }, [notifications, profile, hasAnyRegistration]);
 
   const items = useMemo(() => {
     const rows = announcements
@@ -758,11 +916,116 @@ export function AnnouncementsView({
         >
           <ArrowLeft className="w-5 h-5" />
         </button>
-        <h1 className="text-base font-extrabold text-white">Announcement</h1>
+        <h1 className="text-base font-extrabold text-white">Notifications &amp; Rules</h1>
         <div className="w-11" />
       </div>
 
-      <div className="space-y-3">
+      {/* Device OS Push Alert Toggle Card */}
+      <div className="rounded-2xl border border-[#243a6b] bg-[#101c3d] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <span
+            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              pushPermission === 'granted'
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'bg-amber-500/20 text-amber-300'
+            }`}
+          >
+            {pushPermission === 'granted' ? (
+              <CheckCircle2 className="w-5 h-5" />
+            ) : (
+              <BellRing className="w-5 h-5" />
+            )}
+          </span>
+          <div className="min-w-0">
+            <p className="text-sm font-extrabold text-white">Match &amp; Room Alerts</p>
+            <p className="text-xs text-[#94a3b8]">
+              {pushPermission === 'granted'
+                ? 'Device notification tray alerts are active'
+                : pushPermission === 'denied'
+                ? 'Blocked in browser settings — allow notifications for OS drawer alerts'
+                : 'Enable alerts for match times, Room ID drops & rewards'}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {pushPermission !== 'granted' && pushPermission !== 'unsupported' && onEnablePush ? (
+            <button
+              type="button"
+              onClick={onEnablePush}
+              className="h-9 px-3.5 rounded-xl bg-[#1ea1ff] hover:bg-[#1486db] text-xs font-extrabold text-white"
+            >
+              Enable Match Alerts
+            </button>
+          ) : null}
+          {pushPermission === 'granted' && onTestPush ? (
+            <button
+              type="button"
+              onClick={onTestPush}
+              className="h-9 px-3.5 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-xs font-extrabold text-emerald-300"
+            >
+              Test OS Alert
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Targeted Push Notifications */}
+      {relevantNotifs.length > 0 ? (
+        <div className="space-y-2.5">
+          <p className="text-[11px] font-extrabold tracking-widest text-amber-300 uppercase px-1 flex items-center gap-1.5">
+            <Bell className="w-3.5 h-3.5" />
+            Live Match Alerts ({relevantNotifs.length})
+          </p>
+          {relevantNotifs.map((n) => (
+            <button
+              key={n.id}
+              type="button"
+              onClick={() =>
+                setSelected({
+                  id: n.id,
+                  title: n.title,
+                  category: n.category.toUpperCase(),
+                  body: n.message,
+                  timeLabel: n.scheduledForMs
+                    ? new Date(n.scheduledForMs).toLocaleString()
+                    : formatFirestoreTime(n.createdAt),
+                })
+              }
+              className="w-full text-left rounded-[20px] bg-[#f4f6fa] text-slate-900 p-3.5 shadow-md flex items-start gap-3 hover:bg-white transition-colors"
+            >
+              <img
+                src={logoSrc}
+                alt={pubSet.appName}
+                className="w-10 h-10 rounded-xl object-cover border border-slate-200 bg-slate-900 shrink-0 mt-0.5"
+              />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-start justify-between gap-2">
+                  <h2 className="text-[13.5px] font-extrabold text-slate-950 leading-snug">
+                    {n.title}
+                  </h2>
+                  <span className="text-[10.5px] font-semibold text-slate-500 shrink-0">
+                    {n.scheduledForMs
+                      ? new Date(n.scheduledForMs).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : formatFirestoreTime(n.createdAt)}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-700 whitespace-pre-line leading-snug mt-0.5">
+                  {n.message}
+                </p>
+              </div>
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Official Announcements & Rules */}
+      <div className="space-y-2.5">
+        <p className="text-[11px] font-extrabold tracking-widest text-cyan-400 uppercase px-1">
+          Official Announcements &amp; Rules
+        </p>
         {items.map((item) => (
           <button
             key={item.id}

@@ -1,0 +1,1142 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  orderBy,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { ADMIN_EMAIL, db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  AccountStatus,
+  AdminActivityLog,
+  AdminGrant,
+  AdminLogCategory,
+  AdminRole,
+  AdminSafeUser,
+  AppNotification,
+  BanHistoryLog,
+  CoinTransaction,
+  CoinTxType,
+  NotificationCategory,
+  PaymentRequest,
+  SlotApprovalStatus,
+  SupportInternalNote,
+  SupportTicket,
+  SupportTicketCategory,
+  SupportTicketStatus,
+  Tournament,
+  TournamentSlot,
+  UserProfile,
+} from '../types/ag';
+
+/* ==================== PRIVACY SANITIZATION ==================== */
+
+/**
+ * Strips personal phone numbers (`mobile`) before any user object enters Admin Panel state or exports.
+ */
+export function sanitizeUserForAdmin(u: UserProfile): AdminSafeUser {
+  const { mobile: _hiddenPhone, ...safeUser } = u;
+  return safeUser;
+}
+
+export interface AdminActorMeta {
+  uid: string;
+  email: string;
+  role: AdminRole;
+}
+
+/* ==================== RBAC PERMISSIONS ==================== */
+
+export const ROLE_LABELS: Record<AdminRole, string> = {
+  super_admin: 'Super Admin',
+  admin: 'Admin',
+  tournament_manager: 'Tournament Manager',
+  support_manager: 'Support Manager',
+  finance_manager: 'Finance Manager',
+};
+
+export const ROLE_DESCRIPTIONS: Record<AdminRole, string> = {
+  super_admin: 'Complete system authority including RBAC admin management & critical security.',
+  admin: 'Full operational access across users, tournaments, payments, support & app settings.',
+  tournament_manager: 'Create/edit tournaments, manage slots, room IDs & distribute match prizes.',
+  support_manager: 'Manage support tickets, cheat reports, bans/suspensions & player alerts.',
+  finance_manager: 'Verify UPI deposits, approve/reject withdrawals, process refunds & coin ledger.',
+};
+
+export type AdminPermission =
+  | 'dashboard'
+  | 'users_view'
+  | 'users_moderate'
+  | 'tournaments'
+  | 'finance'
+  | 'coins'
+  | 'support'
+  | 'notifications'
+  | 'settings'
+  | 'rbac'
+  | 'logs';
+
+const ROLE_PERMISSIONS: Record<AdminRole, AdminPermission[]> = {
+  super_admin: [
+    'dashboard',
+    'users_view',
+    'users_moderate',
+    'tournaments',
+    'finance',
+    'coins',
+    'support',
+    'notifications',
+    'settings',
+    'rbac',
+    'logs',
+  ],
+  admin: [
+    'dashboard',
+    'users_view',
+    'users_moderate',
+    'tournaments',
+    'finance',
+    'coins',
+    'support',
+    'notifications',
+    'settings',
+    'logs',
+  ],
+  tournament_manager: ['dashboard', 'users_view', 'tournaments', 'notifications', 'logs'],
+  support_manager: ['dashboard', 'users_view', 'users_moderate', 'support', 'notifications', 'logs'],
+  finance_manager: ['dashboard', 'users_view', 'finance', 'coins', 'logs'],
+};
+
+export function hasAdminPermission(role: AdminRole | null, perm: AdminPermission): boolean {
+  if (!role) return false;
+  return ROLE_PERMISSIONS[role]?.includes(perm) ?? false;
+}
+
+export async function loadMyAdminGrant(
+  uid: string,
+  email?: string | null
+): Promise<AdminGrant | null> {
+  if ((email || '').trim().toLowerCase() === ADMIN_EMAIL) {
+    return {
+      id: uid,
+      email: ADMIN_EMAIL,
+      role: 'super_admin',
+      displayName: 'Super Admin',
+      active: true,
+    };
+  }
+  try {
+    const snap = await getDoc(doc(db, 'admins', uid));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Omit<AdminGrant, 'id'>;
+    if (data.active === false) return null;
+    return {
+      id: snap.id,
+      email: data.email,
+      role: data.role || 'admin',
+      displayName: data.displayName || '',
+      active: true,
+      addedBy: data.addedBy,
+      createdAt: data.createdAt,
+      updatedAt: data.updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertAdminGrant(
+  input: {
+    uid: string;
+    email: string;
+    role: AdminRole;
+    displayName?: string;
+    active?: boolean;
+  },
+  actor: AdminActorMeta
+): Promise<void> {
+  if (actor.role !== 'super_admin') {
+    throw new Error('Only Super Admin can manage administrator accounts.');
+  }
+  const cleanUid = input.uid.trim();
+  const cleanEmail = input.email.trim().toLowerCase();
+  if (!cleanUid || !cleanEmail.includes('@')) {
+    throw new Error('Provide a valid Firebase User UID and email address.');
+  }
+  const path = `admins/${cleanUid}`;
+  try {
+    const ref = doc(db, 'admins', cleanUid);
+    const existing = await getDoc(ref);
+    await setDoc(ref, {
+      email: cleanEmail.slice(0, 120),
+      role: input.role,
+      displayName: (input.displayName || cleanEmail.split('@')[0]).trim().slice(0, 80),
+      active: input.active !== false,
+      addedBy: actor.email.slice(0, 120),
+      createdAt: existing.exists() ? existing.data().createdAt || serverTimestamp() : serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await writeAdminActivityLog(
+      {
+        action: existing.exists() ? 'Updated Admin Role' : 'Added Admin Role',
+        category: 'rbac',
+        targetType: 'admin',
+        targetId: cleanUid,
+        targetLabel: cleanEmail,
+        details: `Assigned role ${ROLE_LABELS[input.role]} (active: ${input.active !== false})`,
+      },
+      actor
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeAdminGrant(grant: AdminGrant, actor: AdminActorMeta): Promise<void> {
+  if (actor.role !== 'super_admin') {
+    throw new Error('Only Super Admin can remove administrators.');
+  }
+  if (grant.id === actor.uid || grant.email.toLowerCase() === ADMIN_EMAIL) {
+    throw new Error('Cannot remove the primary Super Admin.');
+  }
+  const path = `admins/${grant.id}`;
+  try {
+    await deleteDoc(doc(db, 'admins', grant.id));
+    await writeAdminActivityLog(
+      {
+        action: 'Removed Admin',
+        category: 'rbac',
+        targetType: 'admin',
+        targetId: grant.id,
+        targetLabel: grant.email,
+        details: `Revoked ${ROLE_LABELS[grant.role || 'admin']} access`,
+      },
+      actor
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/* ==================== ADMIN AUDIT LOGGING ==================== */
+
+export async function writeAdminActivityLog(
+  input: {
+    action: string;
+    category: AdminLogCategory;
+    targetType: string;
+    targetId: string;
+    targetLabel: string;
+    details: string;
+  },
+  actor: AdminActorMeta
+): Promise<void> {
+  try {
+    await setDoc(doc(collection(db, 'adminLogs')), {
+      action: input.action.trim().slice(0, 100) || 'Admin Action',
+      category: input.category,
+      targetType: input.targetType.trim().slice(0, 40) || 'system',
+      targetId: input.targetId.trim().slice(0, 128) || 'system',
+      targetLabel: input.targetLabel.trim().slice(0, 120) || '-',
+      details: input.details.trim().slice(0, 600) || '-',
+      adminId: actor.uid.slice(0, 128),
+      adminEmail: actor.email.slice(0, 120),
+      adminRole: actor.role,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Could not write admin activity log:', err);
+  }
+}
+
+/* ==================== COIN MANAGEMENT SYSTEM ==================== */
+
+export async function adminAdjustUserCoins(params: {
+  targetUser: AdminSafeUser;
+  mode: 'add' | 'deduct' | 'set' | 'bonus' | 'compensation' | 'fraud_remove';
+  amount: number;
+  adjustWinning: boolean;
+  reason: string;
+  actor: AdminActorMeta;
+}): Promise<void> {
+  const { targetUser, mode, amount, adjustWinning, reason, actor } = params;
+  const cleanReason = reason.trim().slice(0, 300);
+  if (cleanReason.length < 2) {
+    throw new Error('Please enter a transaction reason (min 2 chars).');
+  }
+  const cleanAmount = Math.max(0, Math.floor(Number(amount) || 0));
+  if (mode !== 'set' && cleanAmount <= 0) {
+    throw new Error('Enter a positive coin amount.');
+  }
+
+  const path = `users/${targetUser.uid}`;
+  let txRecord: Omit<CoinTransaction, 'id' | 'createdAt'> | null = null;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', targetUser.uid);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) throw new Error('User not found.');
+
+      const data = snap.data() as UserProfile;
+      const prevBalance = Math.max(0, Math.floor(Number(data.coins) || 0));
+      const prevWinning = Math.min(prevBalance, Math.max(0, Math.floor(Number(data.winningCoins) || 0)));
+      const prevEarned = Math.max(0, Math.floor(Number(data.totalCoinsEarned) || 0));
+      const prevSpent = Math.max(0, Math.floor(Number(data.totalCoinsSpent) || 0));
+
+      let nextBalance = prevBalance;
+      if (mode === 'set') {
+        nextBalance = Math.min(10000000, cleanAmount);
+      } else if (mode === 'deduct' || mode === 'fraud_remove') {
+        nextBalance = Math.max(0, prevBalance - cleanAmount);
+      } else {
+        nextBalance = Math.min(10000000, prevBalance + cleanAmount);
+      }
+
+      const delta = nextBalance - prevBalance;
+      let nextWinning = Math.min(nextBalance, prevWinning);
+      if (adjustWinning) {
+        if (mode === 'set') {
+          nextWinning = Math.min(nextBalance, cleanAmount);
+        } else {
+          nextWinning = Math.min(nextBalance, Math.max(0, prevWinning + delta));
+        }
+      }
+
+      const nextEarned = delta > 0 ? Math.min(100000000, prevEarned + delta) : prevEarned;
+      const nextSpent = delta < 0 ? Math.min(100000000, prevSpent + Math.abs(delta)) : prevSpent;
+
+      tx.update(userRef, {
+        coins: nextBalance,
+        winningCoins: nextWinning,
+        totalCoinsEarned: nextEarned,
+        totalCoinsSpent: nextSpent,
+        updatedAt: serverTimestamp(),
+      });
+
+      const txRef = doc(collection(db, 'coinTransactions'));
+      const username = (data.username || data.ign || data.name || 'Player').slice(0, 60);
+      const userEmail = (data.email || `${data.uid}@player.agbattle`).slice(0, 120);
+      const txType: CoinTxType = mode;
+
+      txRecord = {
+        userId: data.uid,
+        username,
+        userEmail,
+        type: txType,
+        prevBalance,
+        delta,
+        newBalance: nextBalance,
+        prevWinningCoins: prevWinning,
+        newWinningCoins: nextWinning,
+        reason: cleanReason,
+        adminId: actor.uid,
+        adminEmail: actor.email,
+      };
+      tx.set(txRef, {
+        ...txRecord,
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    if (txRecord) {
+      const r = txRecord as Omit<CoinTransaction, 'id' | 'createdAt'>;
+      await writeAdminActivityLog(
+        {
+          action: `Coin ${mode.toUpperCase()}`,
+          category: 'coin',
+          targetType: 'user',
+          targetId: targetUser.uid,
+          targetLabel: `${targetUser.ign} (${targetUser.email})`,
+          details: `${r.prevBalance} → ${r.newBalance} (${r.delta >= 0 ? `+${r.delta}` : r.delta} 𝐀𝐆) · ${cleanReason}`,
+        },
+        actor
+      );
+    }
+  } catch (error) {
+    if (error instanceof Error && (error.message.includes('reason') || error.message.includes('positive'))) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+/* ==================== BAN, SUSPENSION & MODERATION ==================== */
+
+export async function adminModerateUser(params: {
+  targetUser: AdminSafeUser;
+  action: 'ban' | 'suspend' | 'restrict' | 'unban';
+  durationHours?: number;
+  reason: string;
+  revokeSessions: boolean;
+  actor: AdminActorMeta;
+}): Promise<void> {
+  const { targetUser, action, durationHours, reason, revokeSessions, actor } = params;
+  const cleanReason = reason.trim().slice(0, 300);
+  if (cleanReason.length < 2) {
+    throw new Error('Provide a clear moderation reason.');
+  }
+
+  const nextStatus: AccountStatus =
+    action === 'ban'
+      ? 'banned'
+      : action === 'suspend'
+      ? 'suspended'
+      : action === 'restrict'
+      ? 'restricted'
+      : 'active';
+
+  const isBlocked = action === 'ban' || action === 'suspend';
+  const safeHours =
+    action === 'suspend' ? Math.max(1, Math.min(87600, Number(durationHours) || 24)) : 0;
+  const banUntilMs = action === 'suspend' ? Date.now() + safeHours * 3600 * 1000 : 0;
+
+  const path = `users/${targetUser.uid}`;
+  try {
+    const batch = writeBatch(db);
+    const updates: Record<string, unknown> = {
+      banned: isBlocked,
+      accountStatus: nextStatus,
+      banReason: action === 'unban' ? '' : cleanReason,
+      banUntilMs,
+      bannedBy: action === 'unban' ? '' : actor.email.slice(0, 120),
+      updatedAt: serverTimestamp(),
+    };
+    if (revokeSessions || isBlocked) {
+      updates.sessionRevokedAtMs = Date.now();
+    }
+
+    batch.update(doc(db, 'users', targetUser.uid), updates);
+
+    const safeUsername = (targetUser.username || targetUser.ign || targetUser.name || 'Player').slice(0, 60);
+    batch.set(doc(collection(db, 'banLogs')), {
+      userId: targetUser.uid,
+      username: safeUsername,
+      action,
+      ...(action === 'suspend' ? { durationHours: safeHours, expiresAtMs: banUntilMs } : {}),
+      reason: cleanReason,
+      adminId: actor.uid,
+      adminEmail: actor.email.slice(0, 120),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+
+    await writeAdminActivityLog(
+      {
+        action: `Account ${action.toUpperCase()}`,
+        category: 'ban',
+        targetType: 'user',
+        targetId: targetUser.uid,
+        targetLabel: `${targetUser.ign} (${targetUser.email})`,
+        details: `${nextStatus}${action === 'suspend' ? ` (${safeHours}h)` : ''} · ${cleanReason}`,
+      },
+      actor
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminToggleUserVerified(
+  user: AdminSafeUser,
+  verified: boolean,
+  actor: AdminActorMeta
+): Promise<void> {
+  const path = `users/${user.uid}`;
+  try {
+    await updateDoc(doc(db, 'users', user.uid), {
+      verified,
+      updatedAt: serverTimestamp(),
+    });
+    await writeAdminActivityLog(
+      {
+        action: verified ? 'Verified User Account' : 'Unverified User Account',
+        category: 'user',
+        targetType: 'user',
+        targetId: user.uid,
+        targetLabel: `${user.ign} (${user.email})`,
+        details: `Account verification badge set to ${verified ? 'VERIFIED' : 'UNVERIFIED'}`,
+      },
+      actor
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminUpdateSuspiciousFlag(
+  user: AdminSafeUser,
+  suspiciousFlag: boolean,
+  suspiciousReason: string,
+  actor: AdminActorMeta
+): Promise<void> {
+  const path = `users/${user.uid}`;
+  try {
+    await updateDoc(doc(db, 'users', user.uid), {
+      suspiciousFlag,
+      suspiciousReason: suspiciousFlag ? suspiciousReason.trim().slice(0, 240) : '',
+      updatedAt: serverTimestamp(),
+    });
+    await writeAdminActivityLog(
+      {
+        action: suspiciousFlag ? 'Flagged Suspicious User' : 'Cleared Suspicious Flag',
+        category: 'user',
+        targetType: 'user',
+        targetId: user.uid,
+        targetLabel: `${user.ign} (${user.email})`,
+        details: suspiciousFlag ? suspiciousReason.slice(0, 240) : 'Cleared security flag',
+      },
+      actor
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+/* ==================== TOURNAMENT SLOT APPROVAL & CANCELLATION ==================== */
+
+export async function adminUpdateSlotApproval(
+  tournament: Tournament,
+  slotObj: TournamentSlot,
+  approvalStatus: SlotApprovalStatus,
+  actor: AdminActorMeta
+): Promise<void> {
+  const path = `tournaments/${tournament.id}/slots/${slotObj.id}`;
+  try {
+    if (approvalStatus === 'rejected') {
+      await runTransaction(db, async (tx) => {
+        const trnRef = doc(db, 'tournaments', tournament.id);
+        const userRef = doc(db, 'users', slotObj.userId);
+        const slotRef = doc(db, 'tournaments', tournament.id, 'slots', slotObj.id);
+        const regRef = doc(db, 'tournaments', tournament.id, 'registrations', slotObj.userId);
+
+        const [trnSnap, uSnap] = await Promise.all([tx.get(trnRef), tx.get(userRef)]);
+        if (trnSnap.exists()) {
+          const curFilled = (trnSnap.data() as Tournament).filledSlots || 0;
+          tx.update(trnRef, {
+            filledSlots: Math.max(0, curFilled - 1),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (uSnap.exists() && slotObj.feePaid > 0) {
+          const curCoins = (uSnap.data() as UserProfile).coins || 0;
+          tx.update(userRef, {
+            coins: curCoins + slotObj.feePaid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        tx.delete(slotRef);
+        tx.delete(regRef);
+      });
+    } else {
+      await updateDoc(doc(db, 'tournaments', tournament.id, 'slots', slotObj.id), {
+        approvalStatus,
+      });
+    }
+
+    await writeAdminActivityLog(
+      {
+        action: `Registration ${approvalStatus.toUpperCase()}`,
+        category: 'tournament',
+        targetType: 'tournament',
+        targetId: tournament.id,
+        targetLabel: tournament.title,
+        details: `Slot #${slotObj.slot} (${slotObj.ign}) marked ${approvalStatus}${
+          approvalStatus === 'rejected' ? ` · refunded ${slotObj.feePaid} 𝐀𝐆` : ''
+        }`,
+      },
+      actor
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminCancelTournamentWithRefunds(
+  tournament: Tournament,
+  reason: string,
+  actor: AdminActorMeta
+): Promise<void> {
+  const path = `tournaments/${tournament.id}`;
+  try {
+    const slotsSnap = await getDocs(
+      query(
+        collection(db, 'tournaments', tournament.id, 'slots'),
+        where('tournamentId', '==', tournament.id)
+      )
+    );
+    const slots = slotsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TournamentSlot, 'id'>) }));
+
+    for (const s of slots) {
+      await runTransaction(db, async (tx) => {
+        const uRef = doc(db, 'users', s.userId);
+        const uSnap = await tx.get(uRef);
+        if (uSnap.exists() && s.feePaid > 0) {
+          const curCoins = (uSnap.data() as UserProfile).coins || 0;
+          tx.update(uRef, {
+            coins: curCoins + s.feePaid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        tx.delete(doc(db, 'tournaments', tournament.id, 'slots', s.id));
+        tx.delete(doc(db, 'tournaments', tournament.id, 'registrations', s.userId));
+      });
+    }
+
+    await updateDoc(doc(db, 'tournaments', tournament.id), {
+      status: 'cancelled',
+      filledSlots: 0,
+      updatedAt: serverTimestamp(),
+    });
+
+    await writeAdminActivityLog(
+      {
+        action: 'Cancelled Tournament',
+        category: 'tournament',
+        targetType: 'tournament',
+        targetId: tournament.id,
+        targetLabel: tournament.title,
+        details: `Refunded ${slots.length} booked slots · Reason: ${reason || 'Cancelled by admin'}`,
+      },
+      actor
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+/* ==================== PAYMENT REFUND ==================== */
+
+export async function refundApprovedPayment(
+  payment: PaymentRequest,
+  reason: string,
+  coinRate: number,
+  actor: AdminActorMeta
+): Promise<void> {
+  const cleanReason = reason.trim().slice(0, 240) || 'Refund issued by administrator';
+  const path = `payments/${payment.id}`;
+  const coinsToDebit = Math.max(0, Math.round(payment.amount * (coinRate || 1)));
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const payRef = doc(db, 'payments', payment.id);
+      const userRef = doc(db, 'users', payment.userId);
+      const [paySnap, uSnap] = await Promise.all([tx.get(payRef), tx.get(userRef)]);
+
+      if (!paySnap.exists()) throw new Error('Payment not found.');
+      const curPay = paySnap.data() as PaymentRequest;
+      if (curPay.status !== 'approved') {
+        throw new Error('Only approved payments can be refunded.');
+      }
+
+      tx.update(payRef, {
+        status: 'refunded',
+        processedBy: actor.email.slice(0, 120),
+        refundReason: cleanReason,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (uSnap.exists() && coinsToDebit > 0) {
+        const uData = uSnap.data() as UserProfile;
+        const prevBalance = Math.max(0, Math.floor(Number(uData.coins) || 0));
+        const nextBalance = Math.max(0, prevBalance - coinsToDebit);
+        const prevWin = Math.max(0, Math.floor(Number(uData.winningCoins) || 0));
+        const nextWin = Math.min(nextBalance, prevWin);
+        tx.update(userRef, {
+          coins: nextBalance,
+          winningCoins: nextWin,
+          updatedAt: serverTimestamp(),
+        });
+
+        tx.set(doc(collection(db, 'coinTransactions')), {
+          userId: uData.uid,
+          username: (uData.username || uData.ign || 'Player').slice(0, 60),
+          userEmail: (uData.email || payment.userEmail).slice(0, 120),
+          type: 'refund',
+          prevBalance,
+          delta: nextBalance - prevBalance,
+          newBalance: nextBalance,
+          prevWinningCoins: prevWin,
+          newWinningCoins: nextWin,
+          reason: `Payment UTR ${payment.utr} refunded: ${cleanReason}`.slice(0, 300),
+          adminId: actor.uid,
+          adminEmail: actor.email.slice(0, 120),
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
+
+    await writeAdminActivityLog(
+      {
+        action: 'Refunded Payment',
+        category: 'payment',
+        targetType: 'payment',
+        targetId: payment.id,
+        targetLabel: `Rs. ${payment.amount} (${payment.userIgn})`,
+        details: `UTR ${payment.utr} refunded · Reversed up to ${coinsToDebit} 𝐀𝐆 · ${cleanReason}`,
+      },
+      actor
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('Only approved')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+/* ==================== SUPPORT TICKETS & CHEAT REPORTS ==================== */
+
+export async function submitSupportTicket(
+  user: UserProfile,
+  input: {
+    category: SupportTicketCategory;
+    subject: string;
+    description: string;
+    reportedIgnOrUid?: string;
+    relatedTournamentId?: string;
+  }
+): Promise<void> {
+  const subject = input.subject.trim().slice(0, 120);
+  const description = input.description.trim().slice(0, 2500);
+  if (subject.length < 3 || description.length < 5) {
+    throw new Error('Enter a subject (3+ chars) and detailed description (5+ chars).');
+  }
+
+  const path = 'supportTickets';
+  try {
+    const payload: Record<string, unknown> = {
+      userId: user.uid,
+      username: (user.username || user.ign || user.name || 'Player').slice(0, 60),
+      userIgn: (user.ign || user.name || 'Player').slice(0, 60),
+      userEmail: (user.email || `${user.uid}@player.agbattle`).slice(0, 120),
+      category: input.category,
+      subject,
+      description,
+      status: 'pending',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (input.reportedIgnOrUid?.trim()) {
+      payload.reportedIgnOrUid = input.reportedIgnOrUid.trim().slice(0, 80);
+    }
+    if (input.relatedTournamentId?.trim()) {
+      payload.relatedTournamentId = input.relatedTournamentId.trim().slice(0, 128);
+    }
+    await setDoc(doc(collection(db, 'supportTickets')), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function adminUpdateSupportTicket(
+  ticket: SupportTicket,
+  status: SupportTicketStatus,
+  replyText: string,
+  actor: AdminActorMeta
+): Promise<void> {
+  const path = `supportTickets/${ticket.id}`;
+  try {
+    await updateDoc(doc(db, 'supportTickets', ticket.id), {
+      status,
+      replyText: replyText.trim().slice(0, 2500),
+      assignedAdminEmail: actor.email.slice(0, 120),
+      updatedAt: serverTimestamp(),
+    });
+    await writeAdminActivityLog(
+      {
+        action: `Support Ticket ${status.toUpperCase()}`,
+        category: 'support',
+        targetType: 'supportTicket',
+        targetId: ticket.id,
+        targetLabel: `${ticket.userIgn} · ${ticket.subject}`,
+        details: `Marked ${status}${replyText.trim() ? ` · Reply: ${replyText.trim().slice(0, 160)}` : ''}`,
+      },
+      actor
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function fetchTicketInternalNotes(ticketId: string): Promise<SupportInternalNote[]> {
+  const path = `supportTickets/${ticketId}/internalNotes`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'supportTickets', ticketId, 'internalNotes'), orderBy('createdAt', 'desc'))
+    );
+    return snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<SupportInternalNote, 'id'>),
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function addTicketInternalNote(
+  ticketId: string,
+  note: string,
+  actor: AdminActorMeta
+): Promise<void> {
+  const cleanNote = note.trim().slice(0, 1500);
+  if (!cleanNote) throw new Error('Enter an internal note.');
+  const path = `supportTickets/${ticketId}/internalNotes`;
+  try {
+    await setDoc(doc(collection(db, 'supportTickets', ticketId, 'internalNotes')), {
+      ticketId,
+      note: cleanNote,
+      adminId: actor.uid,
+      adminEmail: actor.email.slice(0, 120),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+/* ==================== TARGETED PUSH NOTIFICATIONS ==================== */
+
+export interface NotificationPresetTemplate {
+  id: string;
+  label: string;
+  category: NotificationCategory;
+  title: string;
+  message: string;
+}
+
+export const ESPORTS_NOTIFICATION_PRESETS: NotificationPresetTemplate[] = [
+  {
+    id: 'match_time',
+    label: 'Full Map Match Time',
+    category: 'tournament',
+    title: 'Full Map Match Add Time 🚨',
+    message: '2pm Add Match Time ‼️\nJaldi Se Jaldi Active Ho Jao 🚨',
+  },
+  {
+    id: 'room_live',
+    label: 'Room ID & Pass Live',
+    category: 'tournament',
+    title: 'Room ID & Password Live 🔑',
+    message:
+      'Custom Room credentials are now live inside My Contests!\nJoin the room 10 mins before start time.',
+  },
+  {
+    id: 'starting_soon',
+    label: 'Starting in 15 Mins',
+    category: 'push',
+    title: 'Match Starting in 15 Minutes ⏱️',
+    message:
+      'Check your slot number and keep POV screen recording ON before entering the custom room.',
+  },
+  {
+    id: 'reward_drop',
+    label: 'Reward / Bonus Drop',
+    category: 'reward',
+    title: 'Bonus Coins & Daily Tasks Active 🪙',
+    message:
+      'Complete today’s Daily Check-In and Spin & Win tasks in the Earn tab to collect free 𝐀𝐆 coins!',
+  },
+  {
+    id: 'maintenance',
+    label: 'Maintenance Notice',
+    category: 'maintenance',
+    title: 'Scheduled Server Maintenance ⚙️',
+    message:
+      'AG BATTLE will undergo brief maintenance for stability upgrades. All coins and booked slots remain safe.',
+  },
+];
+
+export async function sendTargetedNotification(
+  input: {
+    title: string;
+    message: string;
+    category: NotificationCategory;
+    targetType: 'all' | 'group' | 'user';
+    targetGroup?: 'active' | 'verified' | 'participants';
+    targetUserId?: string;
+    scheduledForMs?: number;
+  },
+  actor: AdminActorMeta
+): Promise<string> {
+  const title = input.title.trim().slice(0, 120);
+  const message = input.message.trim().slice(0, 2000);
+  if (!title || !message) {
+    throw new Error('Enter a notification title and message.');
+  }
+  if (input.targetType === 'user' && !input.targetUserId?.trim()) {
+    throw new Error('Select a target player for personal notification.');
+  }
+
+  const path = 'notifications';
+  try {
+    const ref = doc(collection(db, 'notifications'));
+    const payload: Record<string, unknown> = {
+      title,
+      message,
+      category: input.category,
+      targetType: input.targetType,
+      sentByEmail: actor.email.slice(0, 120),
+      createdAt: serverTimestamp(),
+    };
+    if (input.targetType === 'group') {
+      payload.targetGroup = input.targetGroup || 'active';
+    }
+    if (input.targetType === 'user' && input.targetUserId) {
+      payload.targetUserId = input.targetUserId.trim().slice(0, 128);
+    }
+    if (input.scheduledForMs && input.scheduledForMs > 0) {
+      payload.scheduledForMs = input.scheduledForMs;
+    }
+
+    await setDoc(ref, payload);
+    await writeAdminActivityLog(
+      {
+        action: 'Sent Push Notification',
+        category: 'notification',
+        targetType: input.targetType,
+        targetId: input.targetUserId || input.targetGroup || 'all_players',
+        targetLabel: title,
+        details: `[${input.category}] To ${input.targetType}${
+          input.targetGroup ? ` (${input.targetGroup})` : ''
+        }: ${message.slice(0, 140)}`,
+      },
+      actor
+    );
+    return ref.id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteAppNotification(
+  notif: AppNotification,
+  actor: AdminActorMeta
+): Promise<void> {
+  const path = `notifications/${notif.id}`;
+  try {
+    await deleteDoc(doc(db, 'notifications', notif.id));
+    await writeAdminActivityLog(
+      {
+        action: 'Deleted Notification',
+        category: 'notification',
+        targetType: 'notification',
+        targetId: notif.id,
+        targetLabel: notif.title,
+        details: 'Removed push notification from feed',
+      },
+      actor
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/* ==================== DUPLICATE DETECTION & CSV EXPORTS ==================== */
+
+export interface SuspiciousClusterMap {
+  duplicateFfuidUids: Set<string>;
+  duplicateDeviceUids: Set<string>;
+}
+
+/**
+ * Groups duplicate accounts strictly by Free Fire UID and hardware device signature (NEVER phone number).
+ */
+export function detectSuspiciousClusters(users: AdminSafeUser[]): SuspiciousClusterMap {
+  const byFfuid = new Map<string, string[]>();
+  const byDevSig = new Map<string, string[]>();
+
+  users.forEach((u) => {
+    const ffuid = (u.ffuid || '').trim();
+    if (ffuid.length >= 6) {
+      const list = byFfuid.get(ffuid) || [];
+      list.push(u.uid);
+      byFfuid.set(ffuid, list);
+    }
+    const sig = (u.deviceSignature || '').trim();
+    if (sig && sig !== 'server') {
+      const list = byDevSig.get(sig) || [];
+      list.push(u.uid);
+      byDevSig.set(sig, list);
+    }
+  });
+
+  const duplicateFfuidUids = new Set<string>();
+  byFfuid.forEach((uids) => {
+    if (uids.length > 1) uids.forEach((id) => duplicateFfuidUids.add(id));
+  });
+
+  const duplicateDeviceUids = new Set<string>();
+  byDevSig.forEach((uids) => {
+    if (uids.length > 1) uids.forEach((id) => duplicateDeviceUids.add(id));
+  });
+
+  return { duplicateFfuidUids, duplicateDeviceUids };
+}
+
+function escapeCsvCell(val: unknown): string {
+  const str = String(val ?? '');
+  return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+}
+
+function triggerCsvDownload(filename: string, headers: string[], rows: unknown[][]): void {
+  const csv = [headers, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function exportSafePlayersCsv(players: AdminSafeUser[]): void {
+  const headers = [
+    'UID',
+    'Username',
+    'Full Name',
+    'IGN',
+    'Email',
+    'Free Fire UID',
+    'Account Status',
+    'Verified',
+    'Coins',
+    'Winning Coins',
+    'Total Earned',
+    'Total Spent',
+    'Matches Played',
+    'Tournaments Won',
+    'Logins',
+    'Device OS',
+    'Referral Code',
+    'Referred By',
+  ];
+  const rows = players.map((p) => [
+    p.uid,
+    p.username || '',
+    p.name,
+    p.ign,
+    p.email,
+    p.ffuid || '',
+    p.accountStatus || (p.banned ? 'banned' : 'active'),
+    p.verified ? 'Yes' : 'No',
+    p.coins,
+    Math.min(p.coins, Number(p.winningCoins) || 0),
+    p.totalCoinsEarned || 0,
+    p.totalCoinsSpent || 0,
+    p.matchesPlayed || 0,
+    p.tournamentsWon || 0,
+    p.loginCount || 0,
+    `${p.deviceType || ''} ${p.osName || ''}`.trim(),
+    p.refCode,
+    p.refBy || '',
+  ]);
+  triggerCsvDownload(`ag-battle-players-${new Date().toISOString().slice(0, 10)}.csv`, headers, rows);
+}
+
+export function exportTransactionsCsv(payments: PaymentRequest[]): void {
+  const headers = [
+    'Transaction ID',
+    'User ID',
+    'Username/IGN',
+    'Email',
+    'Amount (INR)',
+    'UTR / Reference',
+    'Status',
+    'Processed By',
+    'Refund Reason',
+    'Created At',
+  ];
+  const rows = payments.map((p) => [
+    p.id,
+    p.userId,
+    p.userIgn,
+    p.userEmail,
+    p.amount,
+    p.utr,
+    p.status,
+    p.processedBy || '',
+    p.refundReason || '',
+    p.createdAt ? p.createdAt.toDate().toISOString() : '',
+  ]);
+  triggerCsvDownload(
+    `ag-battle-payments-${new Date().toISOString().slice(0, 10)}.csv`,
+    headers,
+    rows
+  );
+}
+
+export function exportCoinLedgerCsv(txs: CoinTransaction[]): void {
+  const headers = [
+    'Transaction ID',
+    'User ID',
+    'Username',
+    'Email',
+    'Type',
+    'Previous Coins',
+    'Delta',
+    'New Coins',
+    'Reason',
+    'Admin Email',
+    'Timestamp',
+  ];
+  const rows = txs.map((t) => [
+    t.id,
+    t.userId,
+    t.username,
+    t.userEmail,
+    t.type,
+    t.prevBalance,
+    t.delta,
+    t.newBalance,
+    t.reason,
+    t.adminEmail,
+    t.createdAt ? t.createdAt.toDate().toISOString() : '',
+  ]);
+  triggerCsvDownload(
+    `ag-battle-coin-ledger-${new Date().toISOString().slice(0, 10)}.csv`,
+    headers,
+    rows
+  );
+}
+
+export function exportAdminLogsCsv(logs: AdminActivityLog[]): void {
+  const headers = [
+    'Log ID',
+    'Action',
+    'Category',
+    'Target Type',
+    'Target ID',
+    'Target Label',
+    'Details',
+    'Admin Email',
+    'Admin Role',
+    'Timestamp',
+  ];
+  const rows = logs.map((l) => [
+    l.id,
+    l.action,
+    l.category,
+    l.targetType,
+    l.targetId,
+    l.targetLabel,
+    l.details,
+    l.adminEmail,
+    l.adminRole,
+    l.createdAt ? l.createdAt.toDate().toISOString() : '',
+  ]);
+  triggerCsvDownload(
+    `ag-battle-admin-logs-${new Date().toISOString().slice(0, 10)}.csv`,
+    headers,
+    rows
+  );
+}

@@ -14,6 +14,7 @@ import {
 } from 'firebase/firestore';
 import {
   Bell,
+  BellRing,
   Calendar,
   CalendarCheck,
   CheckCircle2,
@@ -24,6 +25,7 @@ import {
   Plus,
   RefreshCw,
   Shield,
+  ShieldAlert,
   User as UserIcon,
   X,
 } from 'lucide-react';
@@ -38,9 +40,10 @@ import { HomeBannerCarousel } from '../components/HomeBannerCarousel';
 import { LoginSplashAnimation } from '../components/LoginSplashAnimation';
 import { MatchBrowser, MatchFilterTab } from '../components/MatchBrowser';
 import { PlayStoreBannerAd } from '../components/PlayStoreAdCard';
-import { OfflineIndicator } from '../components/PWAInstallButton';
+import { OfflineIndicator, PWAInstallButton } from '../components/PWAInstallButton';
 import { ToastBar } from '../components/ToastBar';
 import {
+  app,
   auth,
   db,
   DEFAULT_LOGO_URL,
@@ -50,6 +53,7 @@ import {
   handleFirestoreError,
   OperationType,
 } from '../firebase';
+import { loadMyAdminGrant } from '../services/adminManagementService';
 import {
   DEFAULT_PAYMENT_SETTINGS,
   DEFAULT_PUBLIC_SETTINGS,
@@ -61,11 +65,27 @@ import {
   joinTournamentSlot,
   loginPlayerWithEmail,
   parseHiddenModes,
+  recordLoginSuccess,
+  recordLogoutEvent,
   registerPlayerWithEmail,
   resolvePublicSettings,
+  updateOnlinePresence,
 } from '../services/agBattleService';
 import {
+  deliverLocalOsNotification,
+  getNotificationPermission,
+  hasDeliveredNotification,
+  hasInitializedNotificationBaseline,
+  initFcmForegroundIfConfigured,
+  isNotificationRelevantToUser,
+  isPushSupported,
+  markNotificationBaselineInitialized,
+  markNotificationDelivered,
+  requestPushPermission,
+} from '../services/pushNotificationService';
+import {
   AnnouncementItem,
+  AppNotification,
   LeaderboardEntry,
   ModeBanner,
   PaymentRequest,
@@ -73,6 +93,7 @@ import {
   PublicSettings,
   ReferralClaim,
   RewardLog,
+  SupportTicket,
   TOURNAMENT_MODES,
   Tournament,
   TournamentCredentials,
@@ -93,9 +114,12 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
   const [introDone, setIntroDone] = useState(false);
   const [enteringArena, setEnteringArena] = useState(false);
   const wasSignedOutRef = useRef(true);
+  const sessionStartRef = useRef(Date.now());
+  const recordedLoginUidRef = useRef<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [fbUser, setFbUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [canAccessAdmin, setCanAccessAdmin] = useState(false);
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [regBlocked, setRegBlocked] = useState(false);
 
@@ -106,11 +130,26 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
   const [myPayments, setMyPayments] = useState<PaymentRequest[]>([]);
   const [myWithdrawals, setMyWithdrawals] = useState<WithdrawalRequest[]>([]);
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
+  const [sharedNotifications, setSharedNotifications] = useState<AppNotification[]>([]);
+  const [personalNotifications, setPersonalNotifications] = useState<AppNotification[]>([]);
+  const [mySupportTickets, setMySupportTickets] = useState<SupportTicket[]>([]);
   const [myRegistrations, setMyRegistrations] = useState<Record<string, TournamentRegistration>>({});
   const [myCredentials, setMyCredentials] = useState<Record<string, TournamentCredentials | null>>({});
   const [referralClaims, setReferralClaims] = useState<ReferralClaim[]>([]);
   const [rewardLogs, setRewardLogs] = useState<RewardLog[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+
+  // Push Notification State
+  const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    getNotificationPermission()
+  );
+  const [pushBannerDismissed, setPushBannerDismissed] = useState(false);
+  const [headsUpNotif, setHeadsUpNotif] = useState<{
+    id: string;
+    title: string;
+    body: string;
+    timeLabel: string;
+  } | null>(null);
 
   // Navigation state
   const [bottomTab, setBottomTab] = useState<BottomTab>('home');
@@ -224,8 +263,21 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
         if (!ensured) {
           setRegBlocked(true);
           setProfile(null);
+          setCanAccessAdmin(false);
         } else {
           setProfile(ensured);
+          if (user.emailVerified) {
+            void loadMyAdminGrant(user.uid, user.email).then((grant) =>
+              setCanAccessAdmin(Boolean(grant) || isAdminEmail(user.email))
+            );
+          } else {
+            setCanAccessAdmin(false);
+          }
+          if (recordedLoginUidRef.current !== user.uid) {
+            recordedLoginUidRef.current = user.uid;
+            sessionStartRef.current = Date.now();
+            void recordLoginSuccess(user, ensured, pubData.appVersion || '2.4.0');
+          }
         }
       } catch (err) {
         let msg = err instanceof Error ? err.message : 'Could not load player profile.';
@@ -258,6 +310,8 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
         void syncSignedInUser(user);
       } else {
         wasSignedOutRef.current = true;
+        recordedLoginUidRef.current = null;
+        setCanAccessAdmin(false);
         setEnteringArena(false);
         setProfile(null);
         setRegBlocked(false);
@@ -290,7 +344,16 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
       doc(db, 'users', fbUser.uid),
       (snap) => {
         if (snap.exists()) {
-          setProfile(snap.data() as UserProfile);
+          const nextProfile = snap.data() as UserProfile;
+          if (
+            nextProfile.sessionRevokedAtMs &&
+            nextProfile.sessionRevokedAtMs > sessionStartRef.current
+          ) {
+            showToast('Your session was revoked by an administrator.');
+            void signOut(auth);
+            return;
+          }
+          setProfile(nextProfile);
         }
       },
       (error) => handleFirestoreError(error, OperationType.GET, `users/${fbUser.uid}`)
@@ -322,7 +385,7 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
     const unsubTournaments = onSnapshot(
       query(
         collection(db, 'tournaments'),
-        where('status', 'in', ['open', 'ongoing', 'closed', 'done'])
+        where('status', 'in', ['upcoming', 'open', 'ongoing', 'closed', 'done', 'cancelled'])
       ),
       (snap) => {
         const list = snap.docs
@@ -407,7 +470,43 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
       (error) => handleFirestoreError(error, OperationType.LIST, 'announcements')
     );
 
+    const unsubSharedNotifs = onSnapshot(
+      query(collection(db, 'notifications'), where('targetType', 'in', ['all', 'group'])),
+      (snap) => {
+        setSharedNotifications(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AppNotification, 'id'>) }))
+        );
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'notifications')
+    );
+
+    const unsubPersonalNotifs = onSnapshot(
+      query(collection(db, 'notifications'), where('targetUserId', '==', fbUser.uid)),
+      (snap) => {
+        setPersonalNotifications(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AppNotification, 'id'>) }))
+        );
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'notifications')
+    );
+
+    const unsubSupportTickets = onSnapshot(
+      query(collection(db, 'supportTickets'), where('userId', '==', fbUser.uid)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<SupportTicket, 'id'>) }))
+          .sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+        setMySupportTickets(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'supportTickets')
+    );
+
+    const presenceInterval = window.setInterval(() => {
+      void updateOnlinePresence(fbUser.uid);
+    }, 60_000);
+
     return () => {
+      window.clearInterval(presenceInterval);
       unsubUser();
       unsubPaySet();
       unsubBanners();
@@ -418,8 +517,11 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
       unsubClaims();
       unsubRewardLogs();
       unsubLeaderboard();
+      unsubSharedNotifs();
+      unsubPersonalNotifs();
+      unsubSupportTickets();
     };
-  }, [authReady, fbUser, hasProfile]);
+  }, [authReady, fbUser, hasProfile, showToast]);
 
   const refreshMyRegistrations = useCallback(async () => {
     if (!fbUser || tournaments.length === 0) {
@@ -595,6 +697,9 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
   };
 
   const handleLogout = async () => {
+    if (fbUser) {
+      await recordLogoutEvent(fbUser.uid, profile, sessionStartRef.current);
+    }
     await signOut(auth);
     setProfile(null);
     setAuthError(null);
@@ -606,6 +711,9 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
 
   const openSlotPicker = (t: Tournament) => {
     if (!profile) return;
+    if (profile.accountStatus === 'restricted') {
+      return showToast('Your account is temporarily restricted from joining tournaments.');
+    }
     if (t.status !== 'open') return showToast('Registration is closed');
     if (!/^\d{6,14}$/.test(profile.ffuid)) {
       showToast('Add your 6-14 digit Free Fire UID in My Profile first');
@@ -664,10 +772,126 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
     setAccountSubView('leaderboard');
   };
 
+  const mergedNotifications = useMemo(() => {
+    const map = new Map<string, AppNotification>();
+    [...sharedNotifications, ...personalNotifications].forEach((n) => map.set(n.id, n));
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        (b.scheduledForMs || b.createdAt?.toMillis() || 0) -
+        (a.scheduledForMs || a.createdAt?.toMillis() || 0)
+    );
+  }, [sharedNotifications, personalNotifications]);
+
+  const hasAnyRegistration = useMemo(
+    () => Object.keys(myRegistrations).length > 0,
+    [myRegistrations]
+  );
+
+  // Foreground FCM & Real-time OS/Heads-up Notification Delivery
+  useEffect(() => {
+    if (!profile) return undefined;
+    let unsubFcm = () => {};
+    void initFcmForegroundIfConfigured(app, (payload) => {
+      if (profile.importanceNotice !== false) {
+        setHeadsUpNotif({
+          id: `fcm_${Date.now()}`,
+          title: payload.title,
+          body: payload.body,
+          timeLabel: 'now',
+        });
+      }
+      void deliverLocalOsNotification({
+        title: payload.title,
+        body: payload.body,
+        icon: payload.icon || pubSet.logoUrl || DEFAULT_LOGO_URL,
+      });
+    }).then((fn) => {
+      unsubFcm = fn;
+    });
+    return () => unsubFcm();
+  }, [profile?.uid, profile?.importanceNotice, pubSet.logoUrl]);
+
+  useEffect(() => {
+    if (!profile || mergedNotifications.length === 0) return;
+    const relevant = mergedNotifications.filter((n) =>
+      isNotificationRelevantToUser(n, profile, hasAnyRegistration)
+    );
+    if (relevant.length === 0) return;
+
+    if (!hasInitializedNotificationBaseline(profile.uid)) {
+      markNotificationBaselineInitialized(
+        profile.uid,
+        relevant.map((n) => n.id)
+      );
+      return;
+    }
+
+    const unseen = relevant.filter((n) => !hasDeliveredNotification(profile.uid, n.id));
+    if (unseen.length === 0) return;
+
+    unseen.forEach((n) => {
+      markNotificationDelivered(profile.uid, n.id);
+      void deliverLocalOsNotification({
+        title: n.title,
+        body: n.message,
+        icon: pubSet.logoUrl || DEFAULT_LOGO_URL,
+        tag: n.id,
+      });
+    });
+
+    const latest = unseen[0];
+    setNoticeSeen(false);
+    if (profile.importanceNotice !== false) {
+      setHeadsUpNotif({
+        id: latest.id,
+        title: latest.title,
+        body: latest.message,
+        timeLabel: 'now',
+      });
+    }
+  }, [mergedNotifications, profile, hasAnyRegistration, pubSet.logoUrl]);
+
+  const handleEnablePushAlerts = async () => {
+    const nextPerm = await requestPushPermission();
+    setPushPermission(nextPerm);
+    if (nextPerm === 'granted') {
+      showToast('Match & Room Alerts enabled on this device!');
+      await deliverLocalOsNotification({
+        title: `${pubSet.appName || 'AG BATTLE'} Alerts Active 🔔`,
+        body: 'You will now receive instant match times, Room ID drops & reward alerts!',
+        icon: pubSet.logoUrl || DEFAULT_LOGO_URL,
+        tag: `ag_welcome_${Date.now()}`,
+      });
+    } else if (nextPerm === 'denied') {
+      showToast('Notifications blocked in browser settings. Enable them to receive tray alerts.');
+    } else {
+      showToast('OS notifications are not supported inside this browser view.');
+    }
+  };
+
+  const handleTestPushAlert = async () => {
+    const res = await deliverLocalOsNotification({
+      title: 'Full Map Match Add Time 🚨',
+      body: '2pm Add Match Time ‼️\nJaldi Se Jaldi Active Ho Jao 🚨',
+      icon: pubSet.logoUrl || DEFAULT_LOGO_URL,
+      tag: `ag_test_${Date.now()}`,
+    });
+    if (res === 'shown') {
+      showToast('OS Notification triggered — check your notification drawer!');
+    } else {
+      setHeadsUpNotif({
+        id: `preview_${Date.now()}`,
+        title: 'Full Map Match Add Time 🚨',
+        body: '2pm Add Match Time ‼️\nJaldi Se Jaldi Active Ho Jao 🚨',
+        timeLabel: 'now',
+      });
+    }
+  };
+
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     tournaments.forEach((t) => {
-      if (t.status === 'open' || t.status === 'ongoing') {
+      if (t.status === 'upcoming' || t.status === 'open' || t.status === 'ongoing') {
         counts[t.mode] = (counts[t.mode] || 0) + 1;
       }
     });
@@ -679,7 +903,16 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
     [tournaments, myRegistrations]
   );
 
-  const unreadNoticeCount = !noticeSeen ? announcements.length + (pubSet.announcement ? 1 : 0) : 0;
+  const relevantNotifCount = useMemo(() => {
+    if (!profile) return 0;
+    return mergedNotifications.filter((n) =>
+      isNotificationRelevantToUser(n, profile, hasAnyRegistration)
+    ).length;
+  }, [mergedNotifications, profile, hasAnyRegistration]);
+
+  const unreadNoticeCount = !noticeSeen
+    ? announcements.length + relevantNotifCount + (pubSet.announcement ? 1 : 0)
+    : 0;
   const logoSrc = pubSet.logoUrl || DEFAULT_LOGO_URL;
 
   if (!introDone || !authReady) {
@@ -772,8 +1005,11 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
     );
   }
 
-  // Banned state
-  if (profile.banned) {
+  // Banned / Temporarily Suspended gate
+  const isTempSuspended = Boolean(
+    profile.accountStatus === 'suspended' && profile.banUntilMs && profile.banUntilMs > Date.now()
+  );
+  if (profile.banned || profile.accountStatus === 'banned' || isTempSuspended) {
     return (
       <div className="ag-wrap">
         <div className="ag-top">
@@ -781,11 +1017,21 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
         </div>
         <div className="ag-card text-center" style={{ borderColor: '#ef4444' }}>
           <h2 className="ag-h2" style={{ color: '#ef4444' }}>
-            Account Suspended
+            {isTempSuspended ? 'Account Temporarily Suspended' : 'Account Banned'}
           </h2>
-          <p className="text-[13px] text-[#7d8db0] mb-3">
-            This account ({profile.email}) has been banned by an administrator.
+          <p className="text-[13px] text-[#cbd5e1] mb-2">
+            Account <span className="font-mono">{profile.email}</span> cannot access matches right now.
           </p>
+          {profile.banReason ? (
+            <p className="text-xs text-red-300 bg-red-950/50 border border-red-800/60 rounded-xl p-2.5 mb-3">
+              Reason: {profile.banReason}
+            </p>
+          ) : null}
+          {isTempSuspended && profile.banUntilMs ? (
+            <p className="text-xs text-amber-300 font-mono mb-3">
+              Suspension ends: {new Date(profile.banUntilMs).toLocaleString()}
+            </p>
+          ) : null}
           <button type="button" className="ag-btn ghost" onClick={handleLogout}>
             Logout
           </button>
@@ -802,9 +1048,11 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
 
   const myOngoingCount = myJoinedTournaments.filter((t) => t.status === 'ongoing').length;
   const myUpcomingCount = myJoinedTournaments.filter(
-    (t) => t.status === 'open' || t.status === 'closed'
+    (t) => t.status === 'upcoming' || t.status === 'open' || t.status === 'closed'
   ).length;
-  const myDoneCount = myJoinedTournaments.filter((t) => t.status === 'done').length;
+  const myDoneCount = myJoinedTournaments.filter(
+    (t) => t.status === 'done' || t.status === 'cancelled'
+  ).length;
 
   const hiddenModeSet = parseHiddenModes(pubSet.hiddenModesCsv);
   const visibleModeCards = MODE_CARD_CONFIG.filter((c) => !hiddenModeSet.has(c.mode));
@@ -835,7 +1083,7 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {isAdminEmail(profile.email) && onOpenAdmin ? (
+            {(canAccessAdmin || isAdminEmail(profile.email)) && onOpenAdmin ? (
               <button
                 type="button"
                 onClick={onOpenAdmin}
@@ -879,6 +1127,50 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
         </div>
       </header>
 
+      {/* Floating Android-Style Heads-Up Notification Toast */}
+      {headsUpNotif ? (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[94%] max-w-md px-1 pointer-events-auto">
+          <div className="rounded-[22px] bg-[#f4f6fa] text-slate-950 p-3.5 shadow-[0_14px_40px_rgba(0,0,0,0.45)] border border-slate-200 flex items-start gap-3">
+            <img
+              src={logoSrc}
+              alt={pubSet.appName}
+              className="w-11 h-11 rounded-xl object-cover border border-slate-200 bg-slate-900 shrink-0 mt-0.5"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setHeadsUpNotif(null);
+                setNoticeSeen(true);
+                setMatchView((v) => ({ ...v, open: false }));
+                setBottomTab('account');
+                setAccountSubView('announcements');
+              }}
+              className="flex-1 min-w-0 text-left"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <p className="text-[13.5px] font-extrabold text-slate-950 leading-snug">
+                  {headsUpNotif.title}
+                </p>
+                <span className="text-[11px] font-semibold text-slate-500 shrink-0">
+                  {headsUpNotif.timeLabel}
+                </span>
+              </div>
+              <p className="text-xs text-slate-700 whitespace-pre-line leading-snug mt-0.5">
+                {headsUpNotif.body}
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setHeadsUpNotif(null)}
+              className="w-7 h-7 rounded-full hover:bg-slate-200 text-slate-500 flex items-center justify-center shrink-0"
+              aria-label="Dismiss alert"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Main Content Area */}
       <main className="max-w-5xl mx-auto px-4 pt-4">
         {matchView.open ? (
@@ -898,7 +1190,60 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
             onOpenLeaderboard={openLeaderboardDirect}
           />
         ) : effectiveBottomTab === 'home' ? (
-          <div className="space-y-5 pb-6">
+          <div className="space-y-4 pb-6">
+            {profile.accountStatus === 'restricted' ? (
+              <div className="rounded-2xl border border-orange-500/40 bg-orange-950/40 px-4 py-3 flex items-start gap-2.5 text-xs text-orange-200">
+                <ShieldAlert className="w-4 h-4 text-orange-400 shrink-0 mt-0.5" />
+                <span>
+                  Your account is temporarily restricted from joining tournaments. Contact Support if you need review.
+                </span>
+              </div>
+            ) : null}
+
+            {pubSet.updateNoticeText?.trim() ? (
+              <div className="rounded-2xl border border-sky-500/40 bg-sky-950/40 px-4 py-3 text-xs text-sky-200 font-semibold">
+                <span className="font-extrabold text-sky-300 uppercase mr-1.5">
+                  v{pubSet.appVersion || '2.4.0'} Update:
+                </span>
+                {pubSet.updateNoticeText}
+              </div>
+            ) : null}
+
+            {isPushSupported() && pushPermission === 'default' && !pushBannerDismissed ? (
+              <div className="rounded-2xl border border-amber-500/40 bg-[#121e3f] px-4 py-3 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <BellRing className="w-5 h-5 text-amber-400 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-extrabold text-white truncate">
+                      Turn on Match &amp; Room Alerts
+                    </p>
+                    <p className="text-[11px] text-[#94a3b8] truncate">
+                      Get phone notification drawer alerts for match time &amp; Room ID
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleEnablePushAlerts()}
+                    className="h-8 px-3 rounded-lg bg-[#1ea1ff] text-[11px] font-extrabold text-white"
+                  >
+                    Enable
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPushBannerDismissed(true)}
+                    className="w-7 h-7 rounded-lg text-slate-400 hover:text-white flex items-center justify-center"
+                    aria-label="Dismiss"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            <PWAInstallButton />
+
             {/* Tournament Rules Card */}
             {pubSet.rulesCardEnabled !== false ? (
               <button
@@ -1170,6 +1515,13 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
             myWithdrawals={myWithdrawals}
             rewardLogs={rewardLogs}
             announcements={announcements}
+            notifications={mergedNotifications}
+            mySupportTickets={mySupportTickets}
+            hasAnyRegistration={hasAnyRegistration}
+            canAccessAdmin={canAccessAdmin}
+            pushPermission={pushPermission}
+            onEnablePush={() => void handleEnablePushAlerts()}
+            onTestPush={() => void handleTestPushAlert()}
             referralClaims={referralClaims}
             leaderboard={leaderboard}
             subView={accountSubView}

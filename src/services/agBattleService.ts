@@ -725,6 +725,10 @@ export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
   quickTopupPresets: '20,50,100,200,500',
   withdrawNoticeText:
     'UPI-added coins, ads coins and other non-winning balances are not eligible for withdrawal. Only Game Win Coins won in tournaments can be withdrawn.',
+  appVersion: '2.4.0',
+  minSupportedVersion: '2.0.0',
+  updateNoticeText: '',
+  adminIdleTimeoutMinutes: 30,
 };
 
 export function resolvePublicSettings(raw?: Partial<PublicSettings>): PublicSettings {
@@ -839,6 +843,16 @@ export function resolvePublicSettings(raw?: Partial<PublicSettings>): PublicSett
   if (!merged.withdrawNoticeText?.trim()) {
     merged.withdrawNoticeText = DEFAULT_PUBLIC_SETTINGS.withdrawNoticeText;
   }
+  if (!merged.appVersion?.trim()) {
+    merged.appVersion = DEFAULT_PUBLIC_SETTINGS.appVersion;
+  }
+  if (!merged.minSupportedVersion?.trim()) {
+    merged.minSupportedVersion = DEFAULT_PUBLIC_SETTINGS.minSupportedVersion;
+  }
+  merged.adminIdleTimeoutMinutes = Math.max(
+    5,
+    Math.min(240, Math.floor(Number(merged.adminIdleTimeoutMinutes ?? 30)))
+  );
   return merged;
 }
 
@@ -884,8 +898,22 @@ export async function ensureAdminRecord(user: User): Promise<void> {
     if (!snap.exists()) {
       await setDoc(adminRef, {
         email: (user.email || ADMIN_EMAIL).trim().toLowerCase(),
+        role: 'super_admin',
+        displayName: (user.displayName || 'Super Admin').trim().slice(0, 80),
+        active: true,
+        addedBy: 'system',
         createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
+    } else {
+      const data = snap.data() as { role?: string; active?: boolean };
+      if (data.role !== 'super_admin' || data.active === false) {
+        await updateDoc(adminRef, {
+          role: 'super_admin',
+          active: true,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
     }
   } catch (err) {
     console.warn('Could not sync admin grant doc:', err);
@@ -958,7 +986,10 @@ export async function seedInitialAdminData(): Promise<void> {
     }
 
     const trnSnap = await getDocs(
-      query(collection(db, 'tournaments'), where('status', 'in', ['open', 'ongoing', 'closed', 'done']))
+      query(
+        collection(db, 'tournaments'),
+        where('status', 'in', ['upcoming', 'open', 'ongoing', 'closed', 'done', 'cancelled'])
+      )
     );
     if (trnSnap.empty) {
       await seedSampleTournaments();
@@ -1283,24 +1314,36 @@ async function ensureUserProfileInternal(
   const refCode = makeRefCode();
   const userEmail = (fbUser.email || '').trim().slice(0, 120) || `${fbUser.uid}@player.agbattle`;
 
+  const usernameBase = (ign || userEmail.split('@')[0] || 'player')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '')
+    .slice(0, 24) || `player${fbUser.uid.slice(0, 5)}`;
+
   const newProfile: Omit<UserProfile, 'createdAt' | 'updatedAt'> = {
     uid: fbUser.uid,
     name: displayName,
     firstName,
     lastName,
+    username: usernameBase,
     mobile,
     ign,
     ffuid,
     email: userEmail,
     coins: 0,
     winningCoins: 0,
+    totalCoinsEarned: 0,
+    totalCoinsSpent: 0,
     banned: false,
+    accountStatus: 'active',
+    verified: Boolean(fbUser.emailVerified),
     refCode,
     refBy: '',
     lastRefClaimId: '',
     matchesPlayed: 0,
+    tournamentsWon: 0,
     totalKills: 0,
     rewardsEarned: 0,
+    loginCount: 0,
     importanceNotice: true,
     dailyStreak: 0,
     spinsUsedToday: 0,
@@ -1687,6 +1730,7 @@ async function runRewardClaimTransaction(params: {
     tx.update(userRef, {
       coins: currentCoins + amount,
       rewardsEarned: nextTotalRewards,
+      totalCoinsEarned: Math.max(0, Math.floor(Number(uData.totalCoinsEarned) || 0)) + amount,
       lastRewardLogId: logId,
       ...extraUpdates,
       updatedAt: serverTimestamp(),
@@ -2067,6 +2111,7 @@ export async function joinTournamentSlot(
       const tData = trnSnap.data() as Tournament;
 
       if (uData.banned) throw new Error('Your account is banned.');
+      if (uData.accountStatus === 'restricted') throw new Error('Your account is temporarily restricted from joining tournaments.');
       if (!/^\d{6,14}$/.test(uData.ffuid)) throw new Error('Add a valid Free Fire UID in Profile first.');
       if (tData.status !== 'open') throw new Error('Tournament registration is closed.');
       if (regSnap.exists()) throw new Error('You are already registered in this match.');
@@ -2083,6 +2128,7 @@ export async function joinTournamentSlot(
         coins: nextCoins,
         winningCoins: nextWinning,
         matchesPlayed: (uData.matchesPlayed || 0) + 1,
+        totalCoinsSpent: (Number(uData.totalCoinsSpent) || 0) + tData.fee,
         updatedAt: serverTimestamp(),
       });
       tx.update(trnRef, {
@@ -2217,6 +2263,7 @@ export async function createTournament(input: {
   slots: number;
   banner: string;
   rules?: string;
+  status?: 'upcoming' | 'open';
 }): Promise<void> {
   try {
     const ref = doc(collection(db, 'tournaments'));
@@ -2236,7 +2283,7 @@ export async function createTournament(input: {
       banner: input.banner,
       rules: (input.rules || '').trim().slice(0, 1000),
       shortId,
-      status: 'open',
+      status: input.status === 'upcoming' ? 'upcoming' : 'open',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -2397,6 +2444,8 @@ export async function payTournamentWinner(
       tx.update(userRef, {
         coins: uData.coins + totalPayout,
         winningCoins: curWinning + totalPayout,
+        totalCoinsEarned: (Number(uData.totalCoinsEarned) || 0) + totalPayout,
+        tournamentsWon: (Number(uData.tournamentsWon) || 0) + 1,
         totalKills: nextKills,
         rewardsEarned: nextRewards,
         updatedAt: serverTimestamp(),
@@ -2445,10 +2494,12 @@ export async function processPaymentRequest(
       });
 
       if (approved && userSnap.exists()) {
-        const curCoins = (userSnap.data() as UserProfile).coins || 0;
+        const uData = userSnap.data() as UserProfile;
+        const curCoins = uData.coins || 0;
         const credit = Math.round(payment.amount * coinRate);
         tx.update(userRef, {
           coins: curCoins + credit,
+          totalCoinsEarned: (Number(uData.totalCoinsEarned) || 0) + credit,
           updatedAt: serverTimestamp(),
         });
       }
@@ -2736,3 +2787,176 @@ export async function deleteAnnouncementItem(id: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, `announcements/${id}`);
   }
 }
+
+/* ==================== DEVICE TELEMETRY & LOGIN TRACKING ==================== */
+
+export interface DeviceTelemetry {
+  deviceType: string;
+  osName: string;
+  appVersion: string;
+  approxRegion: string;
+  deviceSignature: string;
+}
+
+export function collectDeviceTelemetry(appVersion = '2.4.0'): DeviceTelemetry {
+  if (typeof navigator === 'undefined') {
+    return {
+      deviceType: 'Unknown',
+      osName: 'Unknown',
+      appVersion,
+      approxRegion: 'Unknown',
+      deviceSignature: 'server',
+    };
+  }
+  const ua = navigator.userAgent || '';
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  const isTablet = /iPad|Tablet/i.test(ua);
+  const deviceType = isTablet ? 'Tablet' : isMobile ? 'Mobile' : 'Desktop';
+
+  let osName = 'Web';
+  if (/Android/i.test(ua)) osName = 'Android';
+  else if (/iPhone|iPad|iPod/i.test(ua)) osName = 'iOS';
+  else if (/Windows/i.test(ua)) osName = 'Windows';
+  else if (/Mac OS X/i.test(ua)) osName = 'macOS';
+  else if (/Linux/i.test(ua)) osName = 'Linux';
+
+  let tz = 'UTC';
+  try {
+    tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    tz = 'UTC';
+  }
+  const lang = navigator.language || 'en';
+  const approxRegion = `${tz} (${lang})`.slice(0, 80);
+
+  const screenTag =
+    typeof window !== 'undefined' && window.screen
+      ? `${window.screen.width}x${window.screen.height}`
+      : '0x0';
+  const cores = navigator.hardwareConcurrency || 0;
+  const rawSig = `${osName}|${deviceType}|${screenTag}|${cores}|${lang}`;
+  let hash = 0;
+  for (let i = 0; i < rawSig.length; i += 1) {
+    hash = (hash * 31 + rawSig.charCodeAt(i)) >>> 0;
+  }
+  const deviceSignature = `DEV-${hash.toString(16).toUpperCase().padStart(8, '0')}`.slice(0, 40);
+
+  return {
+    deviceType: deviceType.slice(0, 40),
+    osName: osName.slice(0, 40),
+    appVersion: appVersion.slice(0, 32),
+    approxRegion,
+    deviceSignature,
+  };
+}
+
+export function detectAuthMethod(user: User): 'google' | 'email' | 'facebook' | 'discord' {
+  const providers = user.providerData.map((p) => p.providerId);
+  if (providers.includes('google.com')) return 'google';
+  if (providers.includes('facebook.com')) return 'facebook';
+  if (providers.some((p) => p.includes('discord'))) return 'discord';
+  return 'email';
+}
+
+export async function recordLoginSuccess(
+  fbUser: User,
+  profile: UserProfile,
+  appVersion = '2.4.0'
+): Promise<void> {
+  const tel = collectDeviceTelemetry(appVersion);
+  const prevSig = profile.deviceSignature || '';
+  const multiDevice = Boolean(prevSig && prevSig !== tel.deviceSignature);
+  const nowMs = Date.now();
+  const safeUsername = (profile.username || profile.ign || profile.name || 'Player')
+    .trim()
+    .slice(0, 60) || 'Player';
+  const safeEmail = (profile.email || fbUser.email || `${fbUser.uid}@player.agbattle`)
+    .trim()
+    .slice(0, 120);
+
+  try {
+    const userPayload: Record<string, unknown> = {
+      loginCount: Math.max(0, Number(profile.loginCount) || 0) + 1,
+      lastLoginAtMs: nowMs,
+      lastSeenMs: nowMs,
+      deviceType: tel.deviceType,
+      osName: tel.osName,
+      appVersion: tel.appVersion,
+      approxRegion: tel.approxRegion,
+      deviceSignature: tel.deviceSignature,
+      updatedAt: serverTimestamp(),
+    };
+    if (multiDevice) {
+      userPayload.suspiciousFlag = true;
+      userPayload.suspiciousReason = `New device signature detected (${tel.deviceSignature} vs ${prevSig})`.slice(0, 240);
+    }
+    await updateDoc(doc(db, 'users', fbUser.uid), userPayload).catch(() => {});
+
+    const logRef = doc(collection(db, 'loginLogs'));
+    await setDoc(logRef, {
+      userId: fbUser.uid,
+      username: safeUsername,
+      email: safeEmail,
+      status: 'success',
+      method: detectAuthMethod(fbUser),
+      deviceType: tel.deviceType,
+      osName: tel.osName,
+      appVersion: tel.appVersion,
+      approxRegion: tel.approxRegion,
+      deviceSignature: tel.deviceSignature,
+      suspicious: multiDevice,
+      note: multiDevice ? `Multiple device login (${tel.deviceSignature})` : 'Normal sign-in',
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+  } catch {
+    // Non-blocking telemetry
+  }
+}
+
+export async function updateOnlinePresence(uid: string): Promise<void> {
+  if (!uid) return;
+  await updateDoc(doc(db, 'users', uid), {
+    lastSeenMs: Date.now(),
+    updatedAt: serverTimestamp(),
+  }).catch(() => {});
+}
+
+export async function recordLogoutEvent(
+  uid: string,
+  profile: UserProfile | null,
+  sessionStartMs: number
+): Promise<void> {
+  if (!uid) return;
+  const nowMs = Date.now();
+  const durationSec = Math.max(0, Math.min(864000, Math.round((nowMs - sessionStartMs) / 1000)));
+  await updateDoc(doc(db, 'users', uid), {
+    lastLogoutAtMs: nowMs,
+    lastSeenMs: nowMs,
+    updatedAt: serverTimestamp(),
+  }).catch(() => {});
+
+  if (profile) {
+    const tel = collectDeviceTelemetry(profile.appVersion || '2.4.0');
+    const safeUsername = (profile.username || profile.ign || profile.name || 'Player')
+      .trim()
+      .slice(0, 60) || 'Player';
+    const safeEmail = (profile.email || `${uid}@player.agbattle`).trim().slice(0, 120);
+    await setDoc(doc(collection(db, 'loginLogs')), {
+      userId: uid,
+      username: safeUsername,
+      email: safeEmail,
+      status: 'success',
+      method: 'email',
+      deviceType: tel.deviceType,
+      osName: tel.osName,
+      appVersion: tel.appVersion,
+      approxRegion: tel.approxRegion,
+      deviceSignature: tel.deviceSignature,
+      sessionDurationSec: durationSec,
+      suspicious: false,
+      note: `Session ended (${durationSec}s)`,
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+}
+

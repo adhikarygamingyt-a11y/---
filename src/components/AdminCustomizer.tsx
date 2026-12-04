@@ -1324,48 +1324,108 @@ export function AdminCustomizer({
 
       {/* 7. SYSTEM & BACKUPS */}
       {subTab === 'system' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
-            <h3 className="text-sm font-extrabold text-white">App Access &amp; Security</h3>
-            <div className="rounded-xl border border-[#1d315c] bg-[#081024] p-3.5 flex items-center gap-3">
-              <ShieldCheck className="w-5 h-5 text-[#38bdf8] shrink-0" />
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+              <h3 className="text-sm font-extrabold text-white">App Version &amp; Update Notices</h3>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Current App Version
+                  </span>
+                  <input
+                    className="ag-input font-mono text-xs"
+                    value={setDraft.appVersion || '2.4.0'}
+                    onChange={(e) => setSetDraft((s) => ({ ...s, appVersion: e.target.value }))}
+                    placeholder="2.4.0"
+                  />
+                </div>
+                <div>
+                  <span className="ag-lbl" style={{ marginTop: 0 }}>
+                    Min Supported Version
+                  </span>
+                  <input
+                    className="ag-input font-mono text-xs"
+                    value={setDraft.minSupportedVersion || '2.0.0'}
+                    onChange={(e) =>
+                      setSetDraft((s) => ({ ...s, minSupportedVersion: e.target.value }))
+                    }
+                    placeholder="2.0.0"
+                  />
+                </div>
+              </div>
               <div>
-                <p className="text-xs font-extrabold text-white">Verified Administrator Session</p>
-                <p className="text-[11px] text-[#94a3b8]">
-                  Protected access control is active. Administrator identity is never exposed publicly.
-                </p>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  App Update Notice Banner (leave empty to hide)
+                </span>
+                <input
+                  className="ag-input text-xs"
+                  value={setDraft.updateNoticeText || ''}
+                  onChange={(e) => setSetDraft((s) => ({ ...s, updateNoticeText: e.target.value }))}
+                  placeholder="e.g. New v2.4.0 live with instant room alerts!"
+                />
+              </div>
+              <div>
+                <span className="ag-lbl" style={{ marginTop: 0 }}>
+                  Admin Idle Lock Timeout (Minutes, 5–240)
+                </span>
+                <input
+                  type="number"
+                  min={5}
+                  max={240}
+                  className="ag-input font-mono text-xs"
+                  value={setDraft.adminIdleTimeoutMinutes ?? 30}
+                  onChange={(e) =>
+                    setSetDraft((s) => ({
+                      ...s,
+                      adminIdleTimeoutMinutes: Math.max(
+                        5,
+                        Math.min(240, Number(e.target.value) || 30)
+                      ),
+                    }))
+                  }
+                />
               </div>
             </div>
-            <button type="button" className="ag-btn" onClick={onExportJson}>
-              Download JSON Backup
-            </button>
-          </div>
 
-          <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
-            <h3 className="text-sm font-extrabold text-white">Presets &amp; Quick Actions</h3>
-            <button
-              type="button"
-              className="ag-btn ghost"
-              onClick={async () => {
-                await seedSampleTournaments();
-                showToast('Added 3 sample tournaments');
-              }}
-            >
-              Add Sample Tournaments
-            </button>
-            <button
-              type="button"
-              className="ag-btn ghost"
-              onClick={() => {
-                setSetDraft((prev) => ({
-                  ...DEFAULT_PUBLIC_SETTINGS,
-                  logoUrl: prev.logoUrl || DEFAULT_LOGO_URL,
-                }));
-                showToast('Loaded default presets into form — click Save All Changes to apply');
-              }}
-            >
-              Reset All Settings to Factory Defaults
-            </button>
+            <div className="rounded-2xl border border-[#1d315c] bg-[#0b1530] p-5 space-y-3">
+              <h3 className="text-sm font-extrabold text-white">App Access, Backups &amp; Presets</h3>
+              <div className="rounded-xl border border-[#1d315c] bg-[#081024] p-3.5 flex items-center gap-3">
+                <ShieldCheck className="w-5 h-5 text-[#38bdf8] shrink-0" />
+                <div>
+                  <p className="text-xs font-extrabold text-white">Verified Administrator Session</p>
+                  <p className="text-[11px] text-[#94a3b8]">
+                    RBAC &amp; privacy sanitization active. Player phone numbers are never exported.
+                  </p>
+                </div>
+              </div>
+              <button type="button" className="ag-btn" onClick={onExportJson}>
+                Download Sanitized JSON Backup
+              </button>
+              <button
+                type="button"
+                className="ag-btn ghost"
+                onClick={async () => {
+                  await seedSampleTournaments();
+                  showToast('Added 3 sample tournaments');
+                }}
+              >
+                Add Sample Tournaments
+              </button>
+              <button
+                type="button"
+                className="ag-btn ghost"
+                onClick={() => {
+                  setSetDraft((prev) => ({
+                    ...DEFAULT_PUBLIC_SETTINGS,
+                    logoUrl: prev.logoUrl || DEFAULT_LOGO_URL,
+                  }));
+                  showToast('Loaded default presets into form — click Save All Changes to apply');
+                }}
+              >
+                Reset All Settings to Factory Defaults
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -27,10 +27,25 @@ export const TOURNAMENT_MODES = [
 ] as const;
 
 export type TournamentMode = (typeof TOURNAMENT_MODES)[number];
-export type TournamentStatus = 'open' | 'ongoing' | 'closed' | 'done';
+export type TournamentStatus =
+  | 'upcoming'
+  | 'open'
+  | 'closed'
+  | 'ongoing'
+  | 'done'
+  | 'cancelled';
 export type TournamentMatchType = 'Solo' | 'Duo' | 'Squad';
 export type TournamentVersion = 'TPP' | 'FPP';
-export type PaymentStatus = 'pending' | 'approved' | 'rejected';
+export type PaymentStatus = 'pending' | 'approved' | 'rejected' | 'refunded';
+
+export type AccountStatus = 'active' | 'suspended' | 'banned' | 'restricted';
+
+export type AdminRole =
+  | 'super_admin'
+  | 'admin'
+  | 'tournament_manager'
+  | 'support_manager'
+  | 'finance_manager';
 
 export type RewardLogType =
   | 'daily_login'
@@ -107,6 +122,10 @@ export interface PublicSettings {
   hiddenModesCsv?: string;
   quickTopupPresets?: string;
   withdrawNoticeText?: string;
+  appVersion?: string;
+  minSupportedVersion?: string;
+  updateNoticeText?: string;
+  adminIdleTimeoutMinutes?: number;
   updatedAt?: Timestamp;
 }
 
@@ -127,19 +146,42 @@ export interface UserProfile {
   name: string;
   firstName?: string;
   lastName?: string;
+  username?: string;
+  photoUrl?: string;
+  /** Stored only for owner self-edit compatibility; NEVER exposed or read in Admin Panel. */
   mobile?: string;
   ign: string;
   ffuid: string;
   email: string;
   coins: number;
   winningCoins?: number;
+  totalCoinsEarned?: number;
+  totalCoinsSpent?: number;
   banned: boolean;
+  accountStatus?: AccountStatus;
+  verified?: boolean;
+  banReason?: string;
+  banUntilMs?: number;
+  bannedBy?: string;
+  sessionRevokedAtMs?: number;
   refCode: string;
   refBy: string;
   lastRefClaimId: string;
   matchesPlayed?: number;
+  tournamentsWon?: number;
   totalKills?: number;
   rewardsEarned?: number;
+  loginCount?: number;
+  lastLoginAtMs?: number;
+  lastLogoutAtMs?: number;
+  lastSeenMs?: number;
+  deviceType?: string;
+  osName?: string;
+  appVersion?: string;
+  approxRegion?: string;
+  deviceSignature?: string;
+  suspiciousFlag?: boolean;
+  suspiciousReason?: string;
   importanceNotice?: boolean;
   dailyStreak?: number;
   lastDailyLoginDate?: string;
@@ -159,6 +201,9 @@ export interface UserProfile {
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
+
+/** Sanitized user type for Admin Panel — guaranteed free of personal phone numbers or credentials. */
+export type AdminSafeUser = Omit<UserProfile, 'mobile'>;
 
 export interface RewardLog {
   id: string;
@@ -212,6 +257,8 @@ export interface Tournament {
   updatedAt?: Timestamp;
 }
 
+export type SlotApprovalStatus = 'approved' | 'pending' | 'rejected';
+
 export interface TournamentSlot {
   id: string;
   slot: number;
@@ -220,6 +267,7 @@ export interface TournamentSlot {
   ign: string;
   ffuid: string;
   feePaid: number;
+  approvalStatus?: SlotApprovalStatus;
   createdAt?: Timestamp;
 }
 
@@ -247,6 +295,8 @@ export interface PaymentRequest {
   screenshotUrl?: string;
   status: PaymentStatus;
   processedBy?: string;
+  refundReason?: string;
+  relatedTournamentId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -279,4 +329,157 @@ export interface AnnouncementItem {
   active: boolean;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+export interface AdminGrant {
+  id: string;
+  email: string;
+  role: AdminRole;
+  displayName?: string;
+  active: boolean;
+  addedBy?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface LoginActivityLog {
+  id: string;
+  userId: string;
+  username: string;
+  email: string;
+  status: 'success' | 'failed';
+  method: 'google' | 'email' | 'facebook' | 'discord';
+  deviceType: string;
+  osName: string;
+  appVersion: string;
+  approxRegion: string;
+  deviceSignature: string;
+  sessionDurationSec?: number;
+  suspicious?: boolean;
+  note?: string;
+  createdAt?: Timestamp;
+}
+
+export type CoinTxType =
+  | 'add'
+  | 'deduct'
+  | 'set'
+  | 'bonus'
+  | 'compensation'
+  | 'fraud_remove'
+  | 'refund'
+  | 'tournament_win'
+  | 'payment_topup';
+
+export interface CoinTransaction {
+  id: string;
+  userId: string;
+  username: string;
+  userEmail: string;
+  type: CoinTxType;
+  prevBalance: number;
+  delta: number;
+  newBalance: number;
+  prevWinningCoins?: number;
+  newWinningCoins?: number;
+  reason: string;
+  adminId: string;
+  adminEmail: string;
+  createdAt?: Timestamp;
+}
+
+export interface BanHistoryLog {
+  id: string;
+  userId: string;
+  username: string;
+  action: 'ban' | 'suspend' | 'restrict' | 'unban';
+  durationHours?: number;
+  expiresAtMs?: number;
+  reason: string;
+  adminId: string;
+  adminEmail: string;
+  createdAt?: Timestamp;
+}
+
+export type SupportTicketCategory =
+  | 'account'
+  | 'tournament'
+  | 'payment'
+  | 'cheat_report'
+  | 'other';
+
+export type SupportTicketStatus = 'pending' | 'resolved' | 'rejected';
+
+export interface SupportTicket {
+  id: string;
+  userId: string;
+  username: string;
+  userIgn: string;
+  userEmail: string;
+  category: SupportTicketCategory;
+  subject: string;
+  description: string;
+  reportedIgnOrUid?: string;
+  relatedTournamentId?: string;
+  status: SupportTicketStatus;
+  replyText?: string;
+  assignedAdminEmail?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface SupportInternalNote {
+  id: string;
+  ticketId: string;
+  note: string;
+  adminId: string;
+  adminEmail: string;
+  createdAt?: Timestamp;
+}
+
+export type NotificationCategory =
+  | 'push'
+  | 'tournament'
+  | 'maintenance'
+  | 'reward'
+  | 'app_update'
+  | 'personal';
+
+export interface AppNotification {
+  id: string;
+  title: string;
+  message: string;
+  category: NotificationCategory;
+  targetType: 'all' | 'group' | 'user';
+  targetGroup?: 'active' | 'verified' | 'participants';
+  targetUserId?: string;
+  scheduledForMs?: number;
+  sentByEmail: string;
+  createdAt?: Timestamp;
+}
+
+export type AdminLogCategory =
+  | 'user'
+  | 'coin'
+  | 'ban'
+  | 'tournament'
+  | 'payment'
+  | 'reward'
+  | 'rbac'
+  | 'support'
+  | 'notification'
+  | 'settings';
+
+export interface AdminActivityLog {
+  id: string;
+  action: string;
+  category: AdminLogCategory;
+  targetType: string;
+  targetId: string;
+  targetLabel: string;
+  details: string;
+  adminId: string;
+  adminEmail: string;
+  adminRole: AdminRole;
+  createdAt?: Timestamp;
 }

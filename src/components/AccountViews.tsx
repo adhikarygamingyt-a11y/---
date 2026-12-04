@@ -62,12 +62,14 @@ import {
 } from '../services/agBattleService';
 import {
   AnnouncementItem,
+  AppNotification,
   LeaderboardEntry,
   PaymentRequest,
   PaymentSettings,
   PublicSettings,
   ReferralClaim,
   RewardLog,
+  SupportTicket,
   UserProfile,
   WithdrawalRequest,
 } from '../types/ag';
@@ -96,6 +98,13 @@ interface AccountViewsProps {
   myWithdrawals?: WithdrawalRequest[];
   rewardLogs?: RewardLog[];
   announcements?: AnnouncementItem[];
+  notifications?: AppNotification[];
+  mySupportTickets?: SupportTicket[];
+  hasAnyRegistration?: boolean;
+  canAccessAdmin?: boolean;
+  pushPermission?: NotificationPermission | 'unsupported';
+  onEnablePush?: () => void;
+  onTestPush?: () => void;
   referralClaims: ReferralClaim[];
   leaderboard: LeaderboardEntry[];
   subView: AccountSubView;
@@ -116,6 +125,13 @@ export function AccountViews({
   myWithdrawals = [],
   rewardLogs = [],
   announcements = [],
+  notifications = [],
+  mySupportTickets = [],
+  hasAnyRegistration = false,
+  canAccessAdmin = false,
+  pushPermission = 'default',
+  onEnablePush,
+  onTestPush,
   referralClaims,
   leaderboard,
   subView,
@@ -1089,17 +1105,26 @@ export function AccountViews({
     return (
       <SupportCenterView
         pubSet={pubSet}
+        profile={profile}
+        myTickets={mySupportTickets}
         onBack={() => setSubView('menu')}
         onCopy={copyText}
+        showToast={showToast}
       />
     );
   }
 
-  /* ==================== SUBVIEW: ANNOUNCEMENTS ==================== */
+  /* ==================== SUBVIEW: ANNOUNCEMENTS & NOTIFICATIONS ==================== */
   if (subView === 'announcements') {
     return (
       <AnnouncementsView
         announcements={announcements}
+        notifications={notifications}
+        profile={profile}
+        hasAnyRegistration={hasAnyRegistration}
+        pushPermission={pushPermission}
+        onEnablePush={onEnablePush}
+        onTestPush={onTestPush}
         pubSet={pubSet}
         onBack={() => setSubView('menu')}
       />
@@ -1175,7 +1200,7 @@ export function AccountViews({
         </div>
 
         {/* ADMIN ACCESS CARD (Authorized Admin Only) */}
-        {isAdminEmail(profile.email) && onOpenAdmin ? (
+        {(canAccessAdmin || isAdminEmail(profile.email)) && onOpenAdmin ? (
           <button
             type="button"
             onClick={onOpenAdmin}

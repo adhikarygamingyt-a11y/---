@@ -70,6 +70,10 @@
         "hiddenModesCsv": { "type": "string", "maxLength": 300 },
         "quickTopupPresets": { "type": "string", "maxLength": 80 },
         "withdrawNoticeText": { "type": "string", "maxLength": 600 },
+        "appVersion": { "type": "string", "maxLength": 32 },
+        "minSupportedVersion": { "type": "string", "maxLength": 32 },
+        "updateNoticeText": { "type": "string", "maxLength": 300 },
+        "adminIdleTimeoutMinutes": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -109,26 +113,48 @@
     },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Player account record containing IGN, Free Fire UID, coin balance, daily rewards, and PII.",
+      "description": "Player account record containing IGN, Free Fire UID, coin balance, activity telemetry, status, and daily rewards.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "firstName": { "type": "string", "maxLength": 40 },
         "lastName": { "type": "string", "maxLength": 40 },
+        "username": { "type": "string", "maxLength": 40 },
+        "photoUrl": { "type": "string", "maxLength": 300000 },
         "mobile": { "type": "string", "maxLength": 20 },
         "ign": { "type": "string", "minLength": 1, "maxLength": 60 },
         "ffuid": { "type": "string", "maxLength": 20 },
         "email": { "type": "string", "minLength": 3, "maxLength": 120 },
         "coins": { "type": "number" },
         "winningCoins": { "type": "number" },
+        "totalCoinsEarned": { "type": "number" },
+        "totalCoinsSpent": { "type": "number" },
         "banned": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["active", "suspended", "banned", "restricted"] },
+        "verified": { "type": "boolean" },
+        "banReason": { "type": "string", "maxLength": 300 },
+        "banUntilMs": { "type": "number" },
+        "bannedBy": { "type": "string", "maxLength": 120 },
+        "sessionRevokedAtMs": { "type": "number" },
         "refCode": { "type": "string", "minLength": 4, "maxLength": 16, "pattern": "^[A-Z0-9]+$" },
         "refBy": { "type": "string", "maxLength": 128 },
         "lastRefClaimId": { "type": "string", "maxLength": 128 },
         "matchesPlayed": { "type": "number" },
+        "tournamentsWon": { "type": "number" },
         "totalKills": { "type": "number" },
         "rewardsEarned": { "type": "number" },
+        "loginCount": { "type": "number" },
+        "lastLoginAtMs": { "type": "number" },
+        "lastLogoutAtMs": { "type": "number" },
+        "lastSeenMs": { "type": "number" },
+        "deviceType": { "type": "string", "maxLength": 40 },
+        "osName": { "type": "string", "maxLength": 40 },
+        "appVersion": { "type": "string", "maxLength": 32 },
+        "approxRegion": { "type": "string", "maxLength": 80 },
+        "deviceSignature": { "type": "string", "maxLength": 80 },
+        "suspiciousFlag": { "type": "boolean" },
+        "suspiciousReason": { "type": "string", "maxLength": 240 },
         "importanceNotice": { "type": "boolean" },
         "dailyStreak": { "type": "number" },
         "lastDailyLoginDate": { "type": "string", "maxLength": 16 },
@@ -165,7 +191,7 @@
     },
     "RewardLog": {
       "title": "RewardLog",
-      "description": "Immutable daily-scoped reward claim record for Daily Login, Daily Tasks, Spin & Win, and Watch & Earn.",
+      "description": "Immutable daily-scoped reward claim record.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -215,21 +241,9 @@
         "mode": {
           "type": "string",
           "enum": [
-            "Full Map",
-            "Survival",
-            "Free Match",
-            "Lone Wolf",
-            "Clash Squad",
-            "Full Map 2",
-            "Survival 2",
-            "CS Headshot",
-            "LW Headshot",
-            "BR Rank",
-            "CS Rank",
-            "Solo",
-            "Duo",
-            "Squad",
-            "Custom Room"
+            "Full Map", "Survival", "Free Match", "Lone Wolf", "Clash Squad",
+            "Full Map 2", "Survival 2", "CS Headshot", "LW Headshot",
+            "BR Rank", "CS Rank", "Solo", "Duo", "Squad", "Custom Room"
           ]
         },
         "map": { "type": "string", "maxLength": 60 },
@@ -244,25 +258,15 @@
         "banner": { "type": "string", "maxLength": 500000 },
         "rules": { "type": "string", "maxLength": 1000 },
         "shortId": { "type": "string", "maxLength": 16 },
-        "status": { "type": "string", "enum": ["open", "ongoing", "closed", "done"] },
+        "status": { "type": "string", "enum": ["upcoming", "open", "closed", "ongoing", "done", "cancelled"] },
         "winnerUid": { "type": "string", "maxLength": 128 },
         "winnerIgn": { "type": "string", "maxLength": 60 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "title",
-        "mode",
-        "map",
-        "fee",
-        "prize",
-        "slots",
-        "filledSlots",
-        "time",
-        "banner",
-        "status",
-        "createdAt",
-        "updatedAt"
+        "title", "mode", "map", "fee", "prize", "slots",
+        "filledSlots", "time", "banner", "status", "createdAt", "updatedAt"
       ]
     },
     "TournamentSlot": {
@@ -276,6 +280,7 @@
         "ign": { "type": "string", "minLength": 1, "maxLength": 60 },
         "ffuid": { "type": "string", "minLength": 6, "maxLength": 14, "pattern": "^[0-9]{6,14}$" },
         "feePaid": { "type": "number" },
+        "approvalStatus": { "type": "string", "enum": ["approved", "pending", "rejected"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["slot", "tournamentId", "userId", "ign", "ffuid", "feePaid", "createdAt"]
@@ -314,35 +319,33 @@
         "amount": { "type": "number" },
         "utr": { "type": "string", "minLength": 10, "maxLength": 20, "pattern": "^[a-zA-Z0-9]+$" },
         "screenshotUrl": { "type": "string", "maxLength": 450000 },
-        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "refunded"] },
         "processedBy": { "type": "string", "maxLength": 120 },
+        "refundReason": { "type": "string", "maxLength": 240 },
+        "relatedTournamentId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "userId",
-        "userIgn",
-        "userEmail",
-        "amount",
-        "utr",
-        "status",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["userId", "userIgn", "userEmail", "amount", "utr", "status", "createdAt", "updatedAt"]
     },
     "AdminGrant": {
       "title": "AdminGrant",
-      "description": "Admin role grant document.",
+      "description": "RBAC admin user grant with role assignment.",
       "type": "object",
       "properties": {
         "email": { "type": "string", "minLength": 3, "maxLength": 120 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "role": { "type": "string", "enum": ["super_admin", "admin", "tournament_manager", "support_manager", "finance_manager"] },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "active": { "type": "boolean" },
+        "addedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["email", "createdAt"]
     },
     "WithdrawalRequest": {
       "title": "WithdrawalRequest",
-      "description": "Player winning-coin withdrawal payout request via Google Play Redeem Code (up to Rs 100) or UPI (Rs 1000 to Rs 5000).",
+      "description": "Player winning-coin withdrawal payout request.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -359,18 +362,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "userId",
-        "userIgn",
-        "userEmail",
-        "method",
-        "payoutTarget",
-        "coinsRequested",
-        "amountRs",
-        "status",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["userId", "userIgn", "userEmail", "method", "payoutTarget", "coinsRequested", "amountRs", "status", "createdAt", "updatedAt"]
     },
     "AnnouncementItem": {
       "title": "AnnouncementItem",
@@ -385,68 +377,160 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["title", "category", "body", "active", "createdAt", "updatedAt"]
+    },
+    "LoginActivityLog": {
+      "title": "LoginActivityLog",
+      "description": "User authentication session log including device, OS, method, and suspicious activity indicators.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["success", "failed"] },
+        "method": { "type": "string", "enum": ["google", "email", "facebook", "discord"] },
+        "deviceType": { "type": "string", "maxLength": 40 },
+        "osName": { "type": "string", "maxLength": 40 },
+        "appVersion": { "type": "string", "maxLength": 32 },
+        "approxRegion": { "type": "string", "maxLength": 80 },
+        "deviceSignature": { "type": "string", "maxLength": 80 },
+        "sessionDurationSec": { "type": "number" },
+        "suspicious": { "type": "boolean" },
+        "note": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "email", "status", "method", "deviceType", "osName", "appVersion", "createdAt"]
+    },
+    "CoinTransaction": {
+      "title": "CoinTransaction",
+      "description": "Immutable admin coin adjustment and payout ledger entry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "userEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "type": { "type": "string", "enum": ["add", "deduct", "set", "bonus", "compensation", "fraud_remove", "refund", "tournament_win", "payment_topup"] },
+        "prevBalance": { "type": "number" },
+        "delta": { "type": "number" },
+        "newBalance": { "type": "number" },
+        "prevWinningCoins": { "type": "number" },
+        "newWinningCoins": { "type": "number" },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "adminId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "adminEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "userEmail", "type", "prevBalance", "delta", "newBalance", "reason", "adminId", "adminEmail", "createdAt"]
+    },
+    "BanHistoryLog": {
+      "title": "BanHistoryLog",
+      "description": "Immutable moderation record of user bans, suspensions, restrictions, and unbans.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "action": { "type": "string", "enum": ["ban", "suspend", "restrict", "unban"] },
+        "durationHours": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "adminId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "adminEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "action", "reason", "adminId", "adminEmail", "createdAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Player support ticket or cheat/fraud report.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 60 },
+        "userIgn": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "userEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["account", "tournament", "payment", "cheat_report", "other"] },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 2500 },
+        "reportedIgnOrUid": { "type": "string", "maxLength": 80 },
+        "relatedTournamentId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "resolved", "rejected"] },
+        "replyText": { "type": "string", "maxLength": 2500 },
+        "assignedAdminEmail": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "userIgn", "userEmail", "category", "subject", "description", "status", "createdAt", "updatedAt"]
+    },
+    "SupportInternalNote": {
+      "title": "SupportInternalNote",
+      "description": "Admin-only internal note on a support ticket.",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "note": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "adminId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "adminEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ticketId", "note", "adminId", "adminEmail", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Targeted, group, or broadcast push notification and announcement.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "category": { "type": "string", "enum": ["push", "tournament", "maintenance", "reward", "app_update", "personal"] },
+        "targetType": { "type": "string", "enum": ["all", "group", "user"] },
+        "targetGroup": { "type": "string", "enum": ["active", "verified", "participants"] },
+        "targetUserId": { "type": "string", "maxLength": 128 },
+        "scheduledForMs": { "type": "number" },
+        "sentByEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "message", "category", "targetType", "sentByEmail", "createdAt"]
+    },
+    "AdminActivityLog": {
+      "title": "AdminActivityLog",
+      "description": "Immutable administrative audit trail.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "category": { "type": "string", "enum": ["user", "coin", "ban", "tournament", "payment", "reward", "rbac", "support", "notification", "settings"] },
+        "targetType": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetLabel": { "type": "string", "maxLength": 120 },
+        "details": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "adminId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "adminEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "adminRole": { "type": "string", "enum": ["super_admin", "admin", "tournament_manager", "support_manager", "finance_manager"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "category", "targetType", "targetId", "targetLabel", "details", "adminId", "adminEmail", "adminRole", "createdAt"]
     }
   },
   "firestore": {
-    "/settings/public": {
-      "schema": { "$ref": "#/entities/PublicSettings" },
-      "description": "Public app branding, coin rates, maintenance flags, rules, support links, legal content, and announcement."
-    },
-    "/settings/payment": {
-      "schema": { "$ref": "#/entities/PaymentSettings" },
-      "description": "Protected UPI destination settings."
-    },
-    "/modeBanners/{bannerId}": {
-      "schema": { "$ref": "#/entities/ModeBanner" },
-      "description": "Default banner images per tournament mode."
-    },
-    "/users/{userId}": {
-      "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Player profile, stats, daily reward state, and coin ledger isolated by owner and admin."
-    },
-    "/users/{userId}/rewardLogs/{logId}": {
-      "schema": { "$ref": "#/entities/RewardLog" },
-      "description": "Immutable per-day reward claim ledger preventing duplicate reward claims."
-    },
-    "/leaderboard/{userId}": {
-      "schema": { "$ref": "#/entities/LeaderboardEntry" },
-      "description": "Public-safe leaderboard stats for Top Players without PII."
-    },
-    "/referralCodes/{code}": {
-      "schema": { "$ref": "#/entities/ReferralCode" },
-      "description": "Public-safe referral code lookup documents."
-    },
-    "/tournaments/{tournamentId}": {
-      "schema": { "$ref": "#/entities/Tournament" },
-      "description": "Tournament metadata and slot capacity."
-    },
-    "/tournaments/{tournamentId}/slots/{slotId}": {
-      "schema": { "$ref": "#/entities/TournamentSlot" },
-      "description": "Individual booked slot numbers inside a tournament."
-    },
-    "/tournaments/{tournamentId}/registrations/{userId}": {
-      "schema": { "$ref": "#/entities/TournamentRegistration" },
-      "description": "Per-user registration membership gate for room credentials."
-    },
-    "/tournaments/{tournamentId}/private/{docId}": {
-      "schema": { "$ref": "#/entities/TournamentCredentials" },
-      "description": "Private room ID and passkey restricted to registered players and admins."
-    },
-    "/payments/{paymentId}": {
-      "schema": { "$ref": "#/entities/PaymentRequest" },
-      "description": "Player UPI UTR top-up requests and approval statuses."
-    },
-    "/withdrawals/{withdrawalId}": {
-      "schema": { "$ref": "#/entities/WithdrawalRequest" },
-      "description": "Player 𝐀𝐆 coin withdrawal payout requests and approval statuses."
-    },
-    "/announcements/{announcementId}": {
-      "schema": { "$ref": "#/entities/AnnouncementItem" },
-      "description": "Admin-managed announcements visible to signed-in players."
-    },
-    "/admins/{adminId}": {
-      "schema": { "$ref": "#/entities/AdminGrant" },
-      "description": "Additional admin user UIDs."
-    }
+    "/settings/public": { "schema": { "$ref": "#/entities/PublicSettings" }, "description": "Public app branding, coin rates, maintenance flags, rules, support links, legal content, version, and announcement." },
+    "/settings/payment": { "schema": { "$ref": "#/entities/PaymentSettings" }, "description": "Protected UPI destination settings." },
+    "/modeBanners/{bannerId}": { "schema": { "$ref": "#/entities/ModeBanner" }, "description": "Default banner images per tournament mode." },
+    "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Player profile, telemetry, status, stats, daily reward state, and coin ledger isolated by owner and admin." },
+    "/users/{userId}/rewardLogs/{logId}": { "schema": { "$ref": "#/entities/RewardLog" }, "description": "Immutable per-day reward claim ledger." },
+    "/leaderboard/{userId}": { "schema": { "$ref": "#/entities/LeaderboardEntry" }, "description": "Public-safe leaderboard stats for Top Players." },
+    "/referralCodes/{code}": { "schema": { "$ref": "#/entities/ReferralCode" }, "description": "Public-safe referral code lookup documents." },
+    "/tournaments/{tournamentId}": { "schema": { "$ref": "#/entities/Tournament" }, "description": "Tournament metadata and slot capacity." },
+    "/tournaments/{tournamentId}/slots/{slotId}": { "schema": { "$ref": "#/entities/TournamentSlot" }, "description": "Individual booked slot numbers inside a tournament." },
+    "/tournaments/{tournamentId}/registrations/{userId}": { "schema": { "$ref": "#/entities/TournamentRegistration" }, "description": "Per-user registration membership gate for room credentials." },
+    "/tournaments/{tournamentId}/private/{docId}": { "schema": { "$ref": "#/entities/TournamentCredentials" }, "description": "Private room ID and passkey restricted to registered players and admins." },
+    "/payments/{paymentId}": { "schema": { "$ref": "#/entities/PaymentRequest" }, "description": "Player UPI UTR top-up requests and approval statuses." },
+    "/withdrawals/{withdrawalId}": { "schema": { "$ref": "#/entities/WithdrawalRequest" }, "description": "Player coin withdrawal payout requests and approval statuses." },
+    "/announcements/{announcementId}": { "schema": { "$ref": "#/entities/AnnouncementItem" }, "description": "Admin-managed announcements visible to signed-in players." },
+    "/admins/{adminId}": { "schema": { "$ref": "#/entities/AdminGrant" }, "description": "Admin RBAC role assignments." },
+    "/loginLogs/{logId}": { "schema": { "$ref": "#/entities/LoginActivityLog" }, "description": "Authentication login activity logs." },
+    "/coinTransactions/{txId}": { "schema": { "$ref": "#/entities/CoinTransaction" }, "description": "Immutable coin wallet transactions ledger." },
+    "/banLogs/{logId}": { "schema": { "$ref": "#/entities/BanHistoryLog" }, "description": "Immutable ban, suspend, and unban history logs." },
+    "/supportTickets/{ticketId}": { "schema": { "$ref": "#/entities/SupportTicket" }, "description": "Player support tickets and cheat/fraud reports." },
+    "/supportTickets/{ticketId}/internalNotes/{noteId}": { "schema": { "$ref": "#/entities/SupportInternalNote" }, "description": "Admin-only internal investigation notes on tickets." },
+    "/notifications/{notifId}": { "schema": { "$ref": "#/entities/AppNotification" }, "description": "Targeted or broadcast notifications for players." },
+    "/adminLogs/{logId}": { "schema": { "$ref": "#/entities/AdminActivityLog" }, "description": "Immutable admin audit log trail." }
   }
 }

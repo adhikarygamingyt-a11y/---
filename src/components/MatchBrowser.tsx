@@ -74,9 +74,11 @@ export function MatchBrowser({
 
   const filteredByTab = tournaments.filter((t) => {
     if (onlyMine && !myRegistrations[t.id]) return false;
-    if (activeTab === 'upcoming') return t.status === 'open' || t.status === 'closed';
+    if (activeTab === 'upcoming') {
+      return t.status === 'upcoming' || t.status === 'open' || t.status === 'closed';
+    }
     if (activeTab === 'ongoing') return t.status === 'ongoing';
-    return t.status === 'done';
+    return t.status === 'done' || t.status === 'cancelled';
   });
 
   const bannerOf = (t: Tournament) =>
@@ -308,6 +310,8 @@ export function MatchBrowser({
                             `Slot #${myReg.slot}`
                           ) : isFull ? (
                             'MATCH FULL'
+                          ) : t.status === 'upcoming' ? (
+                            'COMING SOON'
                           ) : t.status === 'closed' ? (
                             'CLOSED'
                           ) : t.fee === 0 && pubSet.playAdsEnabled !== false ? (
@@ -323,7 +327,11 @@ export function MatchBrowser({
                     </div>
                   ) : activeTab === 'results' ? (
                     <div className="pt-1">
-                      {t.winnerIgn ? (
+                      {t.status === 'cancelled' ? (
+                        <div className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-center text-xs font-extrabold text-red-700 uppercase">
+                          Match Cancelled · Entry Refunded
+                        </div>
+                      ) : t.winnerIgn ? (
                         <div className="rounded-lg border border-emerald-500/40 bg-emerald-50 px-3 py-2 text-center text-xs font-extrabold text-emerald-700">
                           Winner: {t.winnerIgn} (+{t.prize} coins)
                         </div>
