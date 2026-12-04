@@ -13,7 +13,8 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { ADMIN_EMAIL, db, handleFirestoreError, OperationType } from '../firebase';
+import { ADMIN_EMAIL, auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { sendServerPushNotification } from './pushNotificationService';
 import {
   AccountStatus,
   AdminActivityLog,
@@ -899,6 +900,29 @@ export async function sendTargetedNotification(
     }
 
     await setDoc(ref, payload);
+
+    const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+    if (idToken) {
+      await sendServerPushNotification(
+        {
+          notificationId: ref.id,
+          title,
+          message,
+          category: input.category,
+          targetType: input.targetType,
+          targetGroup: input.targetType === 'group' ? input.targetGroup || 'active' : undefined,
+          targetUserId:
+            input.targetType === 'user' && input.targetUserId
+              ? input.targetUserId.trim().slice(0, 128)
+              : undefined,
+          scheduledForMs:
+            input.scheduledForMs && input.scheduledForMs > 0 ? input.scheduledForMs : undefined,
+          url: '/',
+        },
+        idToken
+      );
+    }
+
     await writeAdminActivityLog(
       {
         action: 'Sent Push Notification',

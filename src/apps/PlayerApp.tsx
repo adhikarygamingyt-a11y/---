@@ -73,6 +73,7 @@ import {
 } from '../services/agBattleService';
 import {
   deliverLocalOsNotification,
+  ensureDevicePushSubscribed,
   getNotificationPermission,
   hasDeliveredNotification,
   hasInitializedNotificationBaseline,
@@ -82,6 +83,8 @@ import {
   markNotificationBaselineInitialized,
   markNotificationDelivered,
   requestPushPermission,
+  syncRawPushSubscription,
+  unsubscribeDevicePush,
 } from '../services/pushNotificationService';
 import {
   AnnouncementItem,
@@ -698,6 +701,10 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
 
   const handleLogout = async () => {
     if (fbUser) {
+      const idToken = await fbUser.getIdToken().catch(() => null);
+      if (idToken) {
+        await unsubscribeDevicePush(idToken);
+      }
       await recordLogoutEvent(fbUser.uid, profile, sessionStartRef.current);
     }
     await signOut(auth);
@@ -851,10 +858,121 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
     }
   }, [mergedNotifications, profile, hasAnyRegistration, pubSet.logoUrl]);
 
+  // Sync device Web Push subscription whenever user grants permission or eligibility changes
+  useEffect(() => {
+    if (!fbUser || !profile || pushPermission !== 'granted') return;
+    let cancelled = false;
+    void (async () => {
+      const idToken = await fbUser.getIdToken().catch(() => null);
+      if (!idToken || cancelled) return;
+      await ensureDevicePushSubscribed({
+        idToken,
+        eligibility: {
+          active: !profile.banned && (profile.accountStatus || 'active') === 'active',
+          verified: Boolean(profile.verified),
+          participant: hasAnyRegistration || (profile.matchesPlayed || 0) > 0,
+          importanceNotice: profile.importanceNotice !== false,
+        },
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    fbUser,
+    profile?.uid,
+    profile?.banned,
+    profile?.accountStatus,
+    profile?.verified,
+    profile?.matchesPlayed,
+    profile?.importanceNotice,
+    hasAnyRegistration,
+    pushPermission,
+  ]);
+
+  // Receive background/foreground Service Worker messages (push received, notification clicked, subscription changed)
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !fbUser || !profile) {
+      return undefined;
+    }
+    const handleSwMessage = (event: MessageEvent) => {
+      const msg = (event.data || {}) as {
+        type?: string;
+        notificationId?: string;
+        title?: string;
+        body?: string;
+        subscription?: PushSubscriptionJSON;
+      };
+      if (msg.type === 'AG_PUSH_RECEIVED') {
+        if (msg.notificationId) {
+          markNotificationDelivered(profile.uid, msg.notificationId);
+        }
+        setNoticeSeen(false);
+        if (profile.importanceNotice !== false && msg.title && msg.body) {
+          setHeadsUpNotif({
+            id: msg.notificationId || `push_${Date.now()}`,
+            title: msg.title,
+            body: msg.body,
+            timeLabel: 'now',
+          });
+        }
+      } else if (msg.type === 'AG_NOTIFICATION_CLICKED') {
+        setMatchView((v) => ({ ...v, open: false }));
+        setBottomTab('account');
+        setAccountSubView('announcements');
+        setNoticeSeen(true);
+      } else if (msg.type === 'AG_PUSH_SUBSCRIPTION_CHANGED' && msg.subscription) {
+        void fbUser
+          .getIdToken()
+          .then((idToken) =>
+            syncRawPushSubscription({
+              idToken,
+              subscription: msg.subscription!,
+              eligibility: {
+                active: !profile.banned && (profile.accountStatus || 'active') === 'active',
+                verified: Boolean(profile.verified),
+                participant: hasAnyRegistration || (profile.matchesPlayed || 0) > 0,
+                importanceNotice: profile.importanceNotice !== false,
+              },
+            })
+          )
+          .catch(() => {});
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, [
+    fbUser,
+    profile?.uid,
+    profile?.banned,
+    profile?.accountStatus,
+    profile?.verified,
+    profile?.matchesPlayed,
+    profile?.importanceNotice,
+    hasAnyRegistration,
+  ]);
+
   const handleEnablePushAlerts = async () => {
     const nextPerm = await requestPushPermission();
     setPushPermission(nextPerm);
     if (nextPerm === 'granted') {
+      if (fbUser && profile) {
+        const idToken = await fbUser.getIdToken().catch(() => null);
+        if (idToken) {
+          await ensureDevicePushSubscribed({
+            idToken,
+            eligibility: {
+              active: !profile.banned && (profile.accountStatus || 'active') === 'active',
+              verified: Boolean(profile.verified),
+              participant: hasAnyRegistration || (profile.matchesPlayed || 0) > 0,
+              importanceNotice: profile.importanceNotice !== false,
+            },
+          });
+        }
+      }
       showToast('Match & Room Alerts enabled on this device!');
       await deliverLocalOsNotification({
         title: `${pubSet.appName || 'AG BATTLE'} Alerts Active 🔔`,

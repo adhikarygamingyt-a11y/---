@@ -1,8 +1,15 @@
 import { FirebaseApp } from 'firebase/app';
 import { getMessaging, getToken, isSupported as isMessagingSupported, onMessage } from 'firebase/messaging';
-import { AppNotification, UserProfile } from '../types/ag';
+import { AppNotification, NotificationCategory, UserProfile } from '../types/ag';
 
 export type OsNotificationResult = 'shown' | 'denied' | 'unsupported';
+
+export interface PushEligibility {
+  active: boolean;
+  verified: boolean;
+  participant: boolean;
+  importanceNotice: boolean;
+}
 
 const DELIVERED_KEY_PREFIX = 'ag_push_seen_';
 const INIT_BASELINE_KEY_PREFIX = 'ag_push_init_';
@@ -26,6 +33,199 @@ export async function requestPushPermission(): Promise<NotificationPermission | 
   }
 }
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function arrayBufferToBase64Url(buffer: ArrayBuffer | null | undefined): string {
+  if (!buffer) return '';
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function getReadyServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return null;
+  }
+  try {
+    const existing = await navigator.serviceWorker.getRegistration('/');
+    if (existing && (existing.active || existing.waiting || existing.installing)) {
+      const readyReg = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise<ServiceWorkerRegistration>((resolve) =>
+          setTimeout(() => resolve(existing), 3000)
+        ),
+      ]);
+      return readyReg;
+    }
+    const readyReg = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+    ]);
+    return readyReg;
+  } catch {
+    return null;
+  }
+}
+
+let cachedVapidPublicKey: string | null = null;
+
+async function fetchServerVapidPublicKey(): Promise<string | null> {
+  if (cachedVapidPublicKey) return cachedVapidPublicKey;
+  try {
+    const res = await fetch('/api/push/vapid-public-key', { cache: 'no-store' });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { configured?: boolean; publicKey?: string };
+    if (json.configured && typeof json.publicKey === 'string' && json.publicKey.length > 20) {
+      cachedVapidPublicKey = json.publicKey;
+      return json.publicKey;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureDevicePushSubscribed(params: {
+  idToken: string;
+  eligibility: PushEligibility;
+}): Promise<boolean> {
+  if (!params.idToken || !isPushSupported() || Notification.permission !== 'granted') {
+    return false;
+  }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    return false;
+  }
+
+  try {
+    const [reg, vapidPublicKey] = await Promise.all([
+      getReadyServiceWorkerRegistration(),
+      fetchServerVapidPublicKey(),
+    ]);
+    if (!reg || !vapidPublicKey || !('pushManager' in reg)) {
+      return false;
+    }
+
+    let sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      const currentKey = arrayBufferToBase64Url(sub.options?.applicationServerKey);
+      if (currentKey && currentKey !== vapidPublicKey) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
+    }
+
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+      });
+    }
+
+    const res = await fetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.idToken}`,
+      },
+      body: JSON.stringify({
+        subscription: sub.toJSON(),
+        eligibility: params.eligibility,
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncRawPushSubscription(params: {
+  idToken: string;
+  subscription: PushSubscriptionJSON;
+  eligibility: PushEligibility;
+}): Promise<boolean> {
+  if (!params.idToken || !params.subscription?.endpoint) return false;
+  try {
+    const res = await fetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.idToken}`,
+      },
+      body: JSON.stringify({
+        subscription: params.subscription,
+        eligibility: params.eligibility,
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function unsubscribeDevicePush(idToken: string): Promise<void> {
+  if (!idToken || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+  try {
+    const reg = await getReadyServiceWorkerRegistration();
+    const sub = reg ? await reg.pushManager?.getSubscription() : null;
+    if (!sub?.endpoint) return;
+    await fetch('/api/push/unsubscribe', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ endpoint: sub.endpoint }),
+    }).catch(() => {});
+  } catch {
+    // Ignore cleanup errors on logout
+  }
+}
+
+export async function sendServerPushNotification(
+  input: {
+    notificationId: string;
+    title: string;
+    message: string;
+    category: NotificationCategory;
+    targetType: 'all' | 'group' | 'user';
+    targetGroup?: 'active' | 'verified' | 'participants';
+    targetUserId?: string;
+    scheduledForMs?: number;
+    icon?: string;
+    url?: string;
+  },
+  idToken: string
+): Promise<{ sent?: number; totalTargets?: number; scheduled?: boolean } | null> {
+  if (!idToken) return null;
+  try {
+    const res = await fetch('/api/push/send', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as { sent?: number; totalTargets?: number; scheduled?: boolean };
+  } catch {
+    return null;
+  }
+}
+
 export async function deliverLocalOsNotification(params: {
   title: string;
   body: string;
@@ -43,6 +243,7 @@ export async function deliverLocalOsNotification(params: {
       ? params.icon
       : '/pwa-192x192.png';
 
+  const tag = params.tag || `agbattle-${Date.now()}`;
   const notifOptions: NotificationOptions & {
     renotify?: boolean;
     vibrate?: number[];
@@ -50,7 +251,7 @@ export async function deliverLocalOsNotification(params: {
     body: params.body,
     icon: iconUrl,
     badge: '/pwa-192x192.png',
-    tag: params.tag || `agbattle-${Date.now()}`,
+    tag,
     renotify: true,
     vibrate: [200, 100, 200],
     data: {
@@ -60,15 +261,16 @@ export async function deliverLocalOsNotification(params: {
   };
 
   try {
-    if ('serviceWorker' in navigator) {
-      const reg = await Promise.race([
-        navigator.serviceWorker.ready,
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-      ]);
-      if (reg && 'showNotification' in reg) {
-        await reg.showNotification(params.title, notifOptions);
-        return 'shown';
+    const reg = await getReadyServiceWorkerRegistration();
+    if (reg && 'showNotification' in reg) {
+      if (params.tag && typeof reg.getNotifications === 'function') {
+        const alreadyDisplayed = await reg.getNotifications({ tag: params.tag }).catch(() => []);
+        if (alreadyDisplayed.length > 0) {
+          return 'shown';
+        }
       }
+      await reg.showNotification(params.title, notifOptions);
+      return 'shown';
     }
   } catch {
     // Fall back to Notification constructor below
@@ -171,7 +373,7 @@ export function markNotificationDelivered(uid: string, notifId: string): void {
 
 export async function initFcmForegroundIfConfigured(
   firebaseApp: FirebaseApp,
-  onForegroundMessage: (payload: { title: string; body: string; icon?: string }) => void
+  onForegroundMessage: (payload: { title: string; body: string; icon?: string; tag?: string }) => void
 ): Promise<() => void> {
   const vapidKey = import.meta.env.VITE_FIREBASE_VAPID_KEY as string | undefined;
   if (!vapidKey || typeof window === 'undefined') {
@@ -184,10 +386,10 @@ export async function initFcmForegroundIfConfigured(
 
     const messaging = getMessaging(firebaseApp);
     if (Notification.permission === 'granted' && 'serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.ready.catch(() => undefined);
+      const reg = await getReadyServiceWorkerRegistration();
       await getToken(messaging, {
         vapidKey,
-        serviceWorkerRegistration: reg,
+        serviceWorkerRegistration: reg || undefined,
       }).catch(() => null);
     }
 
@@ -199,6 +401,7 @@ export async function initFcmForegroundIfConfigured(
           title,
           body,
           icon: payload.notification?.icon || '/pwa-192x192.png',
+          tag: payload.data?.notificationId || payload.data?.tag || undefined,
         });
       }
     });

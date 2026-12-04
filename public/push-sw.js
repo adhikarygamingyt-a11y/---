@@ -1,5 +1,5 @@
-/* AG BATTLE Service Worker Push & Notification Click Handler */
-/* Loaded by Workbox via importScripts in vite.config.ts */
+/* AG BATTLE Service Worker Push, FCM Background & Notification Click Handler */
+/* Loaded by Workbox via importScripts in vite.config.ts and firebase-messaging-sw.js */
 
 self.addEventListener('push', (event) => {
   let payload = {};
@@ -14,56 +14,120 @@ self.addEventListener('push', (event) => {
     }
   }
 
-  const notificationData = payload.notification || payload.data || payload;
-  const title = String(notificationData.title || 'AG BATTLE Alert');
+  const notifObj = payload.notification && typeof payload.notification === 'object' ? payload.notification : {};
+  const dataObj = payload.data && typeof payload.data === 'object' ? payload.data : {};
+
+  const title = String(notifObj.title || dataObj.title || payload.title || 'AG BATTLE Alert');
   const body = String(
-    notificationData.body || notificationData.message || 'New tournament update available.'
+    notifObj.body ||
+      dataObj.body ||
+      dataObj.message ||
+      payload.body ||
+      payload.message ||
+      'New tournament update available.'
   );
-  const icon = String(notificationData.icon || '/pwa-192x192.png');
-  const badge = String(notificationData.badge || '/pwa-192x192.png');
-  const tag = String(notificationData.tag || `agbattle-${Date.now()}`);
-  const url = String((payload.data && payload.data.url) || notificationData.url || '/');
+  const rawIcon = String(notifObj.icon || dataObj.icon || payload.icon || '/pwa-192x192.png');
+  const icon = rawIcon.startsWith('http') || rawIcon.startsWith('/') ? rawIcon : '/pwa-192x192.png';
+  const badge = '/pwa-192x192.png';
+  const notificationId = String(dataObj.notificationId || '');
+  const tag = String(notificationId || dataObj.tag || notifObj.tag || payload.tag || `agbattle-${Date.now()}`);
+  const url = String(dataObj.url || notifObj.click_action || payload.url || '/');
 
   event.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      icon,
-      badge,
-      tag,
-      renotify: true,
-      requireInteraction: false,
-      vibrate: [200, 100, 200],
-      timestamp: Date.now(),
-      data: {
-        url,
-        notificationId: notificationData.notificationId || '',
-      },
-    })
+    (async () => {
+      await self.registration.showNotification(title, {
+        body,
+        icon,
+        badge,
+        tag,
+        renotify: true,
+        requireInteraction: false,
+        vibrate: [200, 100, 200],
+        timestamp: Date.now(),
+        data: {
+          url,
+          notificationId,
+          category: String(dataObj.category || ''),
+        },
+      });
+
+      const windowClients = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      for (const client of windowClients) {
+        client.postMessage({
+          type: 'AG_PUSH_RECEIVED',
+          notificationId,
+          title,
+          body,
+          icon,
+          url,
+        });
+      }
+    })()
   );
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl =
-    (event.notification && event.notification.data && event.notification.data.url) || '/';
+  const notifData = (event.notification && event.notification.data) || {};
+  const rawUrl = typeof notifData.url === 'string' ? notifData.url : '/';
+  const targetUrl = rawUrl.startsWith('/') && !rawUrl.startsWith('//') ? rawUrl : '/';
 
   event.waitUntil(
     self.clients
       .matchAll({ type: 'window', includeUncontrolled: true })
-      .then((clientList) => {
+      .then(async (clientList) => {
         for (const client of clientList) {
-          if ('focus' in client) {
-            client.postMessage({
-              type: 'AG_NOTIFICATION_CLICKED',
-              data: event.notification.data || {},
-            });
-            return client.focus();
+          try {
+            const clientUrl = new URL(client.url);
+            if (!clientUrl.pathname.startsWith('/admin') && 'focus' in client) {
+              client.postMessage({
+                type: 'AG_NOTIFICATION_CLICKED',
+                data: notifData,
+              });
+              return await client.focus();
+            }
+          } catch {
+            // Continue searching
           }
         }
         if (self.clients.openWindow) {
-          return self.clients.openWindow(targetUrl);
+          return await self.clients.openWindow(targetUrl);
         }
         return undefined;
       })
+  );
+});
+
+self.addEventListener('pushsubscriptionchange', (event) => {
+  const key =
+    event.oldSubscription &&
+    event.oldSubscription.options &&
+    event.oldSubscription.options.applicationServerKey;
+  if (!key) return;
+
+  event.waitUntil(
+    (async () => {
+      try {
+        const newSub = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: key,
+        });
+        const windowClients = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        for (const client of windowClients) {
+          client.postMessage({
+            type: 'AG_PUSH_SUBSCRIPTION_CHANGED',
+            subscription: newSub.toJSON(),
+          });
+        }
+      } catch {
+        // Client will re-sync on next visit
+      }
+    })()
   );
 });
