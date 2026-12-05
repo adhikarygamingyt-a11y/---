@@ -49,6 +49,7 @@ export type AdminTab =
   | 'logins'
   | 'coins'
   | 'support'
+  | 'gmail'
   | 'push'
   | 'ann'
   | 'ban'

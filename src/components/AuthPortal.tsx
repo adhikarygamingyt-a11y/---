@@ -9,6 +9,7 @@ import {
   validatePromoCode,
 } from '../services/agBattleService';
 import { PublicSettings } from '../types/ag';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface AuthPortalProps {
   pubSet: PublicSettings;
@@ -249,6 +250,26 @@ export function AuthPortal({
               </div>
             ) : null}
 
+            {/* Primary Official Google Account Sign-In */}
+            <div className="mb-5 space-y-2">
+              <GoogleSignInButton
+                label={showReg ? 'Sign up with Google' : 'Sign in with Google'}
+                loading={busyAuth}
+                onClick={onGoogleSignIn}
+              />
+              <p className="text-[11px] text-center text-[#94a3b8]">
+                Sign in with your Google account for instant arena access &amp; Gmail support
+              </p>
+            </div>
+
+            <div className="flex items-center gap-3 mb-5">
+              <div className="h-px flex-1 bg-[#1b2d56]" />
+              <span className="text-[11px] font-bold text-[#94a3b8] tracking-widest uppercase">
+                Or continue with email
+              </span>
+              <div className="h-px flex-1 bg-[#1b2d56]" />
+            </div>
+
             {/* Form */}
             <form onSubmit={showReg ? onEmailRegister : onEmailLogin} className="space-y-3.5">
               {showReg ? (
@@ -382,79 +403,33 @@ export function AuthPortal({
               </button>
             </form>
 
-            {/* OR Divider */}
+            {/* Secondary Social Auth Divider & Buttons */}
             <div className="flex items-center gap-3 my-6">
               <div className="h-px flex-1 bg-[#1b2d56]" />
-              <span className="text-xs font-bold text-[#94a3b8] tracking-widest">OR</span>
+              <span className="text-xs font-bold text-[#94a3b8] tracking-widest">OTHER OPTIONS</span>
               <div className="h-px flex-1 bg-[#1b2d56]" />
             </div>
 
-            {/* Social Auth Buttons */}
-            {showReg ? (
-              <div className="space-y-2.5">
-                <button
-                  type="button"
-                  disabled={busyAuth}
-                  onClick={onGoogleSignIn}
-                  className="w-full h-12 rounded-xl border border-[#20396e] bg-[#0b1630] hover:bg-[#112042] text-sm font-bold text-white flex items-center justify-center gap-2.5 transition-colors"
-                >
-                  <GoogleIcon />
-                  <span>{busyAuth ? 'Connecting...' : 'Sign Up with Google'}</span>
-                </button>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    disabled={busyAuth}
-                    onClick={onFacebookSignIn}
-                    className="h-11 rounded-xl border border-[#20396e] bg-[#0b1630] hover:bg-[#112042] text-xs font-bold text-white flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <FacebookIcon />
-                    <span>Facebook</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busyAuth}
-                    onClick={onDiscordSignIn}
-                    className="h-11 rounded-xl border border-[#20396e] bg-[#0b1630] hover:bg-[#112042] text-xs font-bold text-white flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <DiscordIcon />
-                    <span>Discord</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                <div className="grid grid-cols-2 gap-3">
-                  <button
-                    type="button"
-                    disabled={busyAuth}
-                    onClick={onGoogleSignIn}
-                    className="h-12 rounded-xl border border-[#20396e] bg-[#0b1630] hover:bg-[#112042] text-sm font-bold text-white flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <GoogleIcon />
-                    <span>Google</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busyAuth}
-                    onClick={onFacebookSignIn}
-                    className="h-12 rounded-xl border border-[#20396e] bg-[#0b1630] hover:bg-[#112042] text-sm font-bold text-white flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <FacebookIcon />
-                    <span>Facebook</span>
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  disabled={busyAuth}
-                  onClick={onDiscordSignIn}
-                  className="w-full h-11 rounded-xl border border-[#20396e] bg-[#0b1630] hover:bg-[#112042] text-sm font-bold text-white flex items-center justify-center gap-2 transition-colors"
-                >
-                  <DiscordIcon />
-                  <span>Continue with Discord</span>
-                </button>
-              </div>
-            )}
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={busyAuth}
+                onClick={onFacebookSignIn}
+                className="h-11 rounded-xl border border-[#20396e] bg-[#0b1630] hover:bg-[#112042] text-xs font-bold text-white flex items-center justify-center gap-2 transition-colors"
+              >
+                <FacebookIcon />
+                <span>Facebook</span>
+              </button>
+              <button
+                type="button"
+                disabled={busyAuth}
+                onClick={onDiscordSignIn}
+                className="h-11 rounded-xl border border-[#20396e] bg-[#0b1630] hover:bg-[#112042] text-xs font-bold text-white flex items-center justify-center gap-2 transition-colors"
+              >
+                <DiscordIcon />
+                <span>Discord</span>
+              </button>
+            </div>
 
             {/* Bottom Prompt */}
             <p className="text-center text-sm text-[#cbd5e1] mt-6">
@@ -597,29 +572,6 @@ export function AuthPortal({
         </div>
       ) : null}
     </div>
-  );
-}
-
-function GoogleIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-      <path
-        fill="#4285F4"
-        d="M23.7 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.6c-.3 1.5-1.1 2.7-2.4 3.6v3h3.9c2.3-2.1 3.6-5.2 3.6-8.7z"
-      />
-      <path
-        fill="#34A853"
-        d="M12 24c3.2 0 6-1.1 8-2.9l-3.9-3c-1.1.7-2.5 1.2-4.1 1.2-3.2 0-5.9-2.1-6.9-5H1.1v3.1C3.1 21.4 7.2 24 12 24z"
-      />
-      <path
-        fill="#FBBC05"
-        d="M5.1 14.3c-.2-.7-.4-1.5-.4-2.3s.2-1.6.4-2.3V6.6H1.1C.4 8.2 0 10.1 0 12s.4 3.8 1.1 5.4l4-3.1z"
-      />
-      <path
-        fill="#EA4335"
-        d="M12 4.8c1.8 0 3.3.6 4.6 1.8l3.4-3.4C18 1.2 15.2 0 12 0 7.2 0 3.1 2.6 1.1 6.6l4 3.1c1-2.9 3.7-4.9 6.9-4.9z"
-      />
-    </svg>
   );
 }
 

@@ -194,15 +194,50 @@ export async function unsubscribeDevicePush(idToken: string): Promise<void> {
   }
 }
 
+export interface ServerPushDeliveryStat {
+  notificationId: string;
+  totalTargets: number;
+  sent: number;
+  failed: number;
+  pruned: number;
+  scheduled: boolean;
+  scheduledForMs?: number;
+  updatedAtMs: number;
+}
+
+export interface ServerPushStatsResponse {
+  activeDeviceCount: number;
+  uniqueUsersCount: number;
+  statsById: Record<string, ServerPushDeliveryStat>;
+}
+
+export async function fetchServerPushStats(idToken: string): Promise<ServerPushStatsResponse | null> {
+  if (!idToken) return null;
+  try {
+    const res = await fetch('/api/push/stats', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ServerPushStatsResponse;
+  } catch {
+    return null;
+  }
+}
+
 export async function sendServerPushNotification(
   input: {
     notificationId: string;
     title: string;
     message: string;
     category: NotificationCategory;
-    targetType: 'all' | 'group' | 'user';
+    targetType: 'all' | 'group' | 'user' | 'users';
     targetGroup?: 'active' | 'verified' | 'participants';
     targetUserId?: string;
+    targetUserIds?: string[];
     scheduledForMs?: number;
     icon?: string;
     url?: string;
@@ -232,6 +267,7 @@ export async function deliverLocalOsNotification(params: {
   icon?: string;
   tag?: string;
   data?: Record<string, unknown>;
+  onTap?: () => void;
 }): Promise<OsNotificationResult> {
   if (!isPushSupported()) return 'unsupported';
   if (Notification.permission !== 'granted') return 'denied';
@@ -253,6 +289,7 @@ export async function deliverLocalOsNotification(params: {
     badge: '/pwa-192x192.png',
     tag,
     renotify: true,
+    silent: false,
     vibrate: [200, 100, 200],
     data: {
       url: '/',
@@ -281,6 +318,7 @@ export async function deliverLocalOsNotification(params: {
     n.onclick = () => {
       try {
         window.focus();
+        params.onTap?.();
       } catch {
         // Ignore focus error in sandboxed contexts
       }
@@ -289,6 +327,64 @@ export async function deliverLocalOsNotification(params: {
     return 'shown';
   } catch {
     return 'unsupported';
+  }
+}
+
+export type PushDestination = 'contests' | 'wallet' | 'support' | 'announcements';
+
+export function getDefaultPushDestinationUrl(category: NotificationCategory): string {
+  if (category === 'tournament') return '/?dest=contests';
+  if (category === 'reward') return '/?dest=wallet';
+  return '/?dest=announcements';
+}
+
+export function resolvePushDestination(input?: {
+  url?: string;
+  destination?: string;
+  category?: string;
+}): PushDestination {
+  const explicit = (input?.destination || '').toLowerCase().trim();
+  if (
+    explicit === 'contests' ||
+    explicit === 'wallet' ||
+    explicit === 'support' ||
+    explicit === 'announcements'
+  ) {
+    return explicit;
+  }
+
+  if (input?.url) {
+    try {
+      const parsed = new URL(input.url, 'https://agbattle.local');
+      const dest = (parsed.searchParams.get('dest') || '').toLowerCase().trim();
+      if (dest === 'contests' || dest === 'wallet' || dest === 'support' || dest === 'announcements') {
+        return dest;
+      }
+    } catch {
+      // Ignore malformed url
+    }
+  }
+
+  if (input?.category === 'tournament') return 'contests';
+  if (input?.category === 'reward') return 'wallet';
+  return 'announcements';
+}
+
+const DISMISSED_PROMPT_PREFIX = 'ag_push_prompt_dismissed_';
+
+export function hasDismissedPushPrompt(uid: string): boolean {
+  try {
+    return localStorage.getItem(`${DISMISSED_PROMPT_PREFIX}${uid}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markPushPromptDismissed(uid: string): void {
+  try {
+    localStorage.setItem(`${DISMISSED_PROMPT_PREFIX}${uid}`, '1');
+  } catch {
+    // Ignore
   }
 }
 
@@ -373,7 +469,14 @@ export function markNotificationDelivered(uid: string, notifId: string): void {
 
 export async function initFcmForegroundIfConfigured(
   firebaseApp: FirebaseApp,
-  onForegroundMessage: (payload: { title: string; body: string; icon?: string; tag?: string }) => void
+  onForegroundMessage: (payload: {
+    title: string;
+    body: string;
+    icon?: string;
+    tag?: string;
+    url?: string;
+    category?: string;
+  }) => void
 ): Promise<() => void> {
   const vapidKey = import.meta.env.VITE_FIREBASE_VAPID_KEY as string | undefined;
   if (!vapidKey || typeof window === 'undefined') {
@@ -402,6 +505,8 @@ export async function initFcmForegroundIfConfigured(
           body,
           icon: payload.notification?.icon || '/pwa-192x192.png',
           tag: payload.data?.notificationId || payload.data?.tag || undefined,
+          url: payload.data?.url || undefined,
+          category: payload.data?.category || undefined,
         });
       }
     });

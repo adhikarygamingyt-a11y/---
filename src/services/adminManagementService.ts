@@ -14,7 +14,10 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { ADMIN_EMAIL, auth, db, handleFirestoreError, OperationType } from '../firebase';
-import { sendServerPushNotification } from './pushNotificationService';
+import {
+  getDefaultPushDestinationUrl,
+  sendServerPushNotification,
+} from './pushNotificationService';
 import {
   AccountStatus,
   AdminActivityLog,
@@ -52,6 +55,40 @@ export interface AdminActorMeta {
   uid: string;
   email: string;
   role: AdminRole;
+}
+
+export async function dispatchAdminPushQuietly(input: {
+  notificationId?: string;
+  title: string;
+  message: string;
+  category: NotificationCategory;
+  targetType: 'all' | 'group' | 'user' | 'users';
+  targetGroup?: 'active' | 'verified' | 'participants';
+  targetUserId?: string;
+  targetUserIds?: string[];
+  url?: string;
+}): Promise<void> {
+  try {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+    if (!idToken) return;
+    await sendServerPushNotification(
+      {
+        notificationId:
+          input.notificationId || `auto_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        title: input.title,
+        message: input.message,
+        category: input.category,
+        targetType: input.targetType,
+        targetGroup: input.targetGroup,
+        targetUserId: input.targetUserId,
+        targetUserIds: input.targetUserIds,
+        url: input.url || getDefaultPushDestinationUrl(input.category),
+      },
+      idToken
+    );
+  } catch {
+    // Non-blocking: Firestore mutation already succeeded
+  }
 }
 
 /* ==================== RBAC PERMISSIONS ==================== */
@@ -361,6 +398,19 @@ export async function adminAdjustUserCoins(params: {
         },
         actor
       );
+      if (r.delta !== 0) {
+        void dispatchAdminPushQuietly({
+          title: r.delta > 0 ? 'Coins Added to Wallet 🪙' : 'Wallet Coins Updated 🪙',
+          message:
+            r.delta > 0
+              ? `+${r.delta} 𝐀𝐆 coins credited (${cleanReason}). New balance: ${r.newBalance} 𝐀𝐆.`
+              : `${r.delta} 𝐀𝐆 coins deducted (${cleanReason}). New balance: ${r.newBalance} 𝐀𝐆.`,
+          category: 'reward',
+          targetType: 'user',
+          targetUserId: targetUser.uid,
+          url: '/?dest=wallet',
+        });
+      }
     }
   } catch (error) {
     if (error instanceof Error && (error.message.includes('reason') || error.message.includes('positive'))) {
@@ -442,6 +492,22 @@ export async function adminModerateUser(params: {
       },
       actor
     );
+    void dispatchAdminPushQuietly({
+      title:
+        action === 'unban'
+          ? 'Account Restored ✅'
+          : action === 'ban'
+          ? 'Account Notice ⚠️'
+          : `Account ${action.charAt(0).toUpperCase()}${action.slice(1)}ed Notice`,
+      message:
+        action === 'unban'
+          ? `Your AG BATTLE account is active again (${cleanReason}).`
+          : `Account status changed to ${nextStatus}: ${cleanReason}`,
+      category: 'personal',
+      targetType: 'user',
+      targetUserId: targetUser.uid,
+      url: '/?dest=announcements',
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -557,6 +623,20 @@ export async function adminUpdateSlotApproval(
       },
       actor
     );
+    void dispatchAdminPushQuietly({
+      title:
+        approvalStatus === 'approved'
+          ? `Slot #${slotObj.slot} Confirmed ✅`
+          : `Slot #${slotObj.slot} Rejected & Refunded`,
+      message:
+        approvalStatus === 'approved'
+          ? `Your entry for ${tournament.title} (Slot #${slotObj.slot}) is confirmed. Watch My Contests for Room ID!`
+          : `Your slot in ${tournament.title} was rejected and ${slotObj.feePaid} 𝐀𝐆 coins were refunded.`,
+      category: 'tournament',
+      targetType: 'user',
+      targetUserId: slotObj.userId,
+      url: approvalStatus === 'rejected' ? '/?dest=wallet' : '/?dest=contests',
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -610,6 +690,18 @@ export async function adminCancelTournamentWithRefunds(
       },
       actor
     );
+
+    const participantIds = Array.from(new Set(slots.map((s) => s.userId).filter(Boolean)));
+    if (participantIds.length > 0) {
+      void dispatchAdminPushQuietly({
+        title: `Match Cancelled & Refunded 🪙`,
+        message: `${tournament.title} has been cancelled (${reason || 'Cancelled by organizer'}). Your entry fee has been refunded to your Wallet.`,
+        category: 'tournament',
+        targetType: 'users',
+        targetUserIds: participantIds,
+        url: '/?dest=wallet',
+      });
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -687,6 +779,14 @@ export async function refundApprovedPayment(
       },
       actor
     );
+    void dispatchAdminPushQuietly({
+      title: 'Payment Refund Processed',
+      message: `Rs. ${payment.amount} (UTR ${payment.utr}) was marked refunded (${cleanReason}).`,
+      category: 'reward',
+      targetType: 'user',
+      targetUserId: payment.userId,
+      url: '/?dest=wallet',
+    });
   } catch (error) {
     if (error instanceof Error && error.message.includes('Only approved')) {
       throw error;
@@ -764,6 +864,16 @@ export async function adminUpdateSupportTicket(
       },
       actor
     );
+    void dispatchAdminPushQuietly({
+      title: `Support Reply: ${ticket.subject.slice(0, 48)}`,
+      message: replyText.trim()
+        ? `${replyText.trim().slice(0, 180)} (Status: ${status})`
+        : `Your support ticket "${ticket.subject}" has been marked ${status}.`,
+      category: 'personal',
+      targetType: 'user',
+      targetUserId: ticket.userId,
+      url: '/?dest=support',
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -857,6 +967,13 @@ export const ESPORTS_NOTIFICATION_PRESETS: NotificationPresetTemplate[] = [
   },
 ];
 
+export interface SendTargetedNotificationResult {
+  notificationId: string;
+  sent?: number;
+  totalTargets?: number;
+  scheduled?: boolean;
+}
+
 export async function sendTargetedNotification(
   input: {
     title: string;
@@ -866,9 +983,10 @@ export async function sendTargetedNotification(
     targetGroup?: 'active' | 'verified' | 'participants';
     targetUserId?: string;
     scheduledForMs?: number;
+    url?: string;
   },
   actor: AdminActorMeta
-): Promise<string> {
+): Promise<SendTargetedNotificationResult> {
   const title = input.title.trim().slice(0, 120);
   const message = input.message.trim().slice(0, 2000);
   if (!title || !message) {
@@ -901,9 +1019,10 @@ export async function sendTargetedNotification(
 
     await setDoc(ref, payload);
 
+    let delivery: { sent?: number; totalTargets?: number; scheduled?: boolean } | null = null;
     const idToken = await auth.currentUser?.getIdToken().catch(() => null);
     if (idToken) {
-      await sendServerPushNotification(
+      delivery = await sendServerPushNotification(
         {
           notificationId: ref.id,
           title,
@@ -917,7 +1036,7 @@ export async function sendTargetedNotification(
               : undefined,
           scheduledForMs:
             input.scheduledForMs && input.scheduledForMs > 0 ? input.scheduledForMs : undefined,
-          url: '/',
+          url: input.url || getDefaultPushDestinationUrl(input.category),
         },
         idToken
       );
@@ -936,7 +1055,12 @@ export async function sendTargetedNotification(
       },
       actor
     );
-    return ref.id;
+    return {
+      notificationId: ref.id,
+      sent: delivery?.sent,
+      totalTargets: delivery?.totalTargets,
+      scheduled: delivery?.scheduled,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }

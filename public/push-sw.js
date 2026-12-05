@@ -14,24 +14,30 @@ self.addEventListener('push', (event) => {
     }
   }
 
-  const notifObj = payload.notification && typeof payload.notification === 'object' ? payload.notification : {};
+  const notifObj =
+    payload.notification && typeof payload.notification === 'object' ? payload.notification : {};
   const dataObj = payload.data && typeof payload.data === 'object' ? payload.data : {};
 
-  const title = String(notifObj.title || dataObj.title || payload.title || 'AG BATTLE Alert');
+  const title = String(notifObj.title || dataObj.title || payload.title || 'AG BATTLE');
   const body = String(
     notifObj.body ||
       dataObj.body ||
       dataObj.message ||
       payload.body ||
       payload.message ||
-      'New tournament update available.'
+      'New update available in AG BATTLE.'
   );
   const rawIcon = String(notifObj.icon || dataObj.icon || payload.icon || '/pwa-192x192.png');
-  const icon = rawIcon.startsWith('http') || rawIcon.startsWith('/') ? rawIcon : '/pwa-192x192.png';
+  const icon =
+    rawIcon.startsWith('https://') || rawIcon.startsWith('/') ? rawIcon : '/pwa-192x192.png';
   const badge = '/pwa-192x192.png';
   const notificationId = String(dataObj.notificationId || '');
-  const tag = String(notificationId || dataObj.tag || notifObj.tag || payload.tag || `agbattle-${Date.now()}`);
-  const url = String(dataObj.url || notifObj.click_action || payload.url || '/');
+  const category = String(dataObj.category || '');
+  const tag = String(
+    notificationId || dataObj.tag || notifObj.tag || payload.tag || `agbattle-${Date.now()}`
+  );
+  const rawUrl = String(dataObj.url || notifObj.click_action || payload.url || '/');
+  const url = rawUrl.startsWith('/') && !rawUrl.startsWith('//') ? rawUrl : '/';
 
   event.waitUntil(
     (async () => {
@@ -42,12 +48,13 @@ self.addEventListener('push', (event) => {
         tag,
         renotify: true,
         requireInteraction: false,
+        silent: false,
         vibrate: [200, 100, 200],
         timestamp: Date.now(),
         data: {
           url,
           notificationId,
-          category: String(dataObj.category || ''),
+          category,
         },
       });
 
@@ -63,6 +70,7 @@ self.addEventListener('push', (event) => {
           body,
           icon,
           url,
+          category,
         });
       }
     })()
@@ -85,7 +93,10 @@ self.addEventListener('notificationclick', (event) => {
             if (!clientUrl.pathname.startsWith('/admin') && 'focus' in client) {
               client.postMessage({
                 type: 'AG_NOTIFICATION_CLICKED',
-                data: notifData,
+                data: {
+                  ...notifData,
+                  url: targetUrl,
+                },
               });
               return await client.focus();
             }

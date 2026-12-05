@@ -80,6 +80,7 @@ export function SupportCenterView({
   profile,
   myTickets = [],
   onBack,
+  onOpenGmail,
   onCopy,
   showToast,
 }: {
@@ -87,6 +88,7 @@ export function SupportCenterView({
   profile?: UserProfile;
   myTickets?: SupportTicket[];
   onBack: () => void;
+  onOpenGmail?: () => void;
   onCopy: (text: string, label: string) => void;
   showToast?: (msg: string) => void;
 }) {
@@ -188,23 +190,31 @@ export function SupportCenterView({
             <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
           </a>
 
-          {/* Email Support */}
-          <button
-            type="button"
-            onClick={() => onCopy(supportEmail, 'Support email')}
-            className="w-full text-left rounded-2xl bg-white border border-slate-100 p-4 flex items-center justify-between gap-3 shadow-sm hover:shadow-md transition-shadow"
-          >
-            <div className="flex items-center gap-3.5 min-w-0">
+          {/* Email Support / Gmail */}
+          <div className="rounded-2xl bg-white border border-slate-100 p-4 flex items-center justify-between gap-3 shadow-sm">
+            <button
+              type="button"
+              onClick={() => (onOpenGmail ? onOpenGmail() : onCopy(supportEmail, 'Support email'))}
+              className="flex items-center gap-3.5 min-w-0 flex-1 text-left"
+            >
               <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-sky-500 to-blue-600 text-white flex items-center justify-center shrink-0 shadow-sm">
                 <Mail className="w-5 h-5" />
               </div>
               <div className="min-w-0">
-                <p className="text-sm font-extrabold text-slate-900">Email Support</p>
+                <p className="text-sm font-extrabold text-slate-900">
+                  {onOpenGmail ? 'Email Support via Gmail' : 'Email Support'}
+                </p>
                 <p className="text-xs text-slate-600 font-mono truncate">{supportEmail}</p>
               </div>
-            </div>
-            <span className="text-[11px] font-bold text-blue-600 shrink-0">Copy</span>
-          </button>
+            </button>
+            <button
+              type="button"
+              onClick={() => onCopy(supportEmail, 'Support email')}
+              className="text-[11px] font-bold text-blue-600 shrink-0 px-2 py-1 rounded-lg hover:bg-blue-50"
+            >
+              Copy
+            </button>
+          </div>
 
           {/* Official WhatsApp Channel */}
           <a
@@ -940,15 +950,15 @@ export function AnnouncementsView({
             <p className="text-sm font-extrabold text-white">Match &amp; Room Alerts</p>
             <p className="text-xs text-[#94a3b8]">
               {pushPermission === 'granted'
-                ? 'Device notification tray alerts are active'
+                ? 'Active — alerts appear in your phone notification tray & lock screen even when AG BATTLE is closed'
                 : pushPermission === 'denied'
-                ? 'Blocked in browser settings — allow notifications for OS drawer alerts'
-                : 'Enable alerts for match times, Room ID drops & rewards'}
+                ? 'Blocked by browser/Android: tap Site Settings (lock icon in address bar) → Permissions → Notifications → Allow'
+                : 'Allow notifications to receive match reminders, Room ID drops, prizes & wallet alerts'}
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          {pushPermission !== 'granted' && pushPermission !== 'unsupported' && onEnablePush ? (
+          {pushPermission === 'default' && onEnablePush ? (
             <button
               type="button"
               onClick={onEnablePush}

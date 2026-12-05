@@ -1,5 +1,6 @@
 import {
   EmailAuthProvider,
+  GoogleAuthProvider,
   reauthenticateWithCredential,
   reauthenticateWithPopup,
   User,
@@ -22,7 +23,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { auth, DEFAULT_LOGO_URL, googleProvider } from '../firebase';
+import { auth, DEFAULT_LOGO_URL, googleProvider, setGmailAccessToken } from '../firebase';
 import {
   AdminActorMeta,
   addTicketInternalNote,
@@ -41,7 +42,9 @@ import {
 import { formatAuthError } from '../services/agBattleService';
 import {
   deliverLocalOsNotification,
+  fetchServerPushStats,
   requestPushPermission,
+  ServerPushStatsResponse,
 } from '../services/pushNotificationService';
 import {
   AdminActivityLog,
@@ -720,15 +723,27 @@ export function NotificationsAdminView({
   const [targetUserId, setTargetUserId] = useState('');
   const [scheduleDatetime, setScheduleDatetime] = useState('');
   const [sending, setSending] = useState(false);
+  const [pushStats, setPushStats] = useState<ServerPushStatsResponse | null>(null);
 
   const logoSrc = pubSet.logoUrl || DEFAULT_LOGO_URL;
+
+  const refreshPushStats = async () => {
+    const token = await auth.currentUser?.getIdToken().catch(() => null);
+    if (!token) return;
+    const stats = await fetchServerPushStats(token);
+    if (stats) setPushStats(stats);
+  };
+
+  useEffect(() => {
+    void refreshPushStats();
+  }, [notifications.length]);
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     setSending(true);
     try {
       const scheduledForMs = scheduleDatetime ? new Date(scheduleDatetime).getTime() : undefined;
-      await sendTargetedNotification(
+      const result = await sendTargetedNotification(
         {
           title,
           message,
@@ -740,7 +755,20 @@ export function NotificationsAdminView({
         },
         actor
       );
-      showToast('Push notification dispatched to players');
+      void refreshPushStats();
+      if (result.scheduled) {
+        showToast(
+          `Scheduled push queued (${result.totalTargets ?? 0} subscribed device(s) targeted)`
+        );
+      } else if (typeof result.totalTargets === 'number') {
+        showToast(
+          result.totalTargets > 0
+            ? `Push sent to ${result.sent ?? 0}/${result.totalTargets} device(s) + inbox`
+            : 'Saved to player inbox (0 subscribed push devices yet)'
+        );
+      } else {
+        showToast('Push notification dispatched to players');
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not dispatch notification');
     } finally {
@@ -969,9 +997,16 @@ export function NotificationsAdminView({
           </div>
 
           <div className="rounded-xl border border-[#1d315c] bg-[#081024] p-3 text-[11px] text-[#94a3b8] space-y-1">
-            <p className="font-bold text-white">Delivery Notes</p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-bold text-white">Delivery Notes</p>
+              {pushStats ? (
+                <span className="font-mono text-[10.5px] text-emerald-300 font-bold">
+                  {pushStats.activeDeviceCount} device(s) · {pushStats.uniqueUsersCount} user(s) subscribed
+                </span>
+              ) : null}
+            </div>
             <p>
-              • Connected devices with &ldquo;Enable Match Alerts&rdquo; granted automatically display this alert in the Android / iOS / Desktop notification tray via Service Worker.
+              • Connected devices with &ldquo;Enable Match Alerts&rdquo; granted automatically display this alert in the Android / iOS / Desktop notification tray via Service Worker even when the app is closed.
             </p>
             <p>
               • Active in-app players also receive a live heads-up toast banner and inbox badge.
@@ -987,45 +1022,63 @@ export function NotificationsAdminView({
         </h3>
         {notifications.length > 0 ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {notifications.map((n) => (
-              <div
-                key={n.id}
-                className="rounded-xl border border-[#1a2b54] bg-[#070e22] p-3.5 space-y-1.5"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="px-2 py-0.5 rounded bg-[#152447] text-[10px] font-extrabold uppercase text-sky-300">
-                        {n.category.replace('_', ' ')}
-                      </span>
-                      <span className="px-2 py-0.5 rounded bg-amber-500/15 text-[10px] font-bold uppercase text-amber-300">
-                        Target: {n.targetType === 'group' ? n.targetGroup : n.targetType}
-                      </span>
+            {notifications.map((n) => {
+              const stat = pushStats?.statsById?.[n.id];
+              return (
+                <div
+                  key={n.id}
+                  className="rounded-xl border border-[#1a2b54] bg-[#070e22] p-3.5 space-y-1.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="px-2 py-0.5 rounded bg-[#152447] text-[10px] font-extrabold uppercase text-sky-300">
+                          {n.category.replace('_', ' ')}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-amber-500/15 text-[10px] font-bold uppercase text-amber-300">
+                          Target: {n.targetType === 'group' ? n.targetGroup : n.targetType}
+                        </span>
+                        {stat ? (
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase font-mono ${
+                              stat.scheduled
+                                ? 'bg-indigo-500/20 text-indigo-300'
+                                : stat.sent > 0
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-slate-700/50 text-slate-300'
+                            }`}
+                          >
+                            {stat.scheduled
+                              ? `Scheduled (${stat.totalTargets})`
+                              : `Push: ${stat.sent}/${stat.totalTargets}`}
+                          </span>
+                        ) : null}
+                      </div>
+                      <h4 className="text-sm font-extrabold text-white mt-1 truncate">{n.title}</h4>
                     </div>
-                    <h4 className="text-sm font-extrabold text-white mt-1 truncate">{n.title}</h4>
+                    {canDelete ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void deleteAppNotification(n, actor).then(() =>
+                            showToast('Notification deleted')
+                          )
+                        }
+                        className="text-red-400 hover:text-red-300 p-1"
+                        aria-label="Delete notification"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    ) : null}
                   </div>
-                  {canDelete ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void deleteAppNotification(n, actor).then(() =>
-                          showToast('Notification deleted')
-                        )
-                      }
-                      className="text-red-400 hover:text-red-300 p-1"
-                      aria-label="Delete notification"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  ) : null}
+                  <p className="text-xs text-[#cbd5e1] whitespace-pre-line">{n.message}</p>
+                  <p className="text-[10.5px] text-[#7d8db0] font-mono">
+                    By {n.sentByEmail} · {formatFirestoreTime(n.createdAt)}
+                    {n.scheduledForMs ? ` · Scheduled: ${new Date(n.scheduledForMs).toLocaleString()}` : ''}
+                  </p>
                 </div>
-                <p className="text-xs text-[#cbd5e1] whitespace-pre-line">{n.message}</p>
-                <p className="text-[10.5px] text-[#7d8db0] font-mono">
-                  By {n.sentByEmail} · {formatFirestoreTime(n.createdAt)}
-                  {n.scheduledForMs ? ` · Scheduled: ${new Date(n.scheduledForMs).toLocaleString()}` : ''}
-                </p>
-              </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
           <p className="text-xs text-[#7d8db0]">No push notifications dispatched yet.</p>
@@ -1400,7 +1453,11 @@ export function ReauthModal({
     setBusy(true);
     try {
       if (auth.currentUser) {
-        await reauthenticateWithPopup(auth.currentUser, googleProvider);
+        const res = await reauthenticateWithPopup(auth.currentUser, googleProvider);
+        const credential = GoogleAuthProvider.credentialFromResult(res);
+        if (credential?.accessToken) {
+          setGmailAccessToken(credential.accessToken);
+        }
       }
       await onConfirmed();
       onClose();

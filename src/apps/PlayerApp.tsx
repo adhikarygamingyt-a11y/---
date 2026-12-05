@@ -1,4 +1,5 @@
 import {
+  GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
   signOut,
@@ -52,6 +53,7 @@ import {
   googleProvider,
   handleFirestoreError,
   OperationType,
+  setGmailAccessToken,
 } from '../firebase';
 import { loadMyAdminGrant } from '../services/adminManagementService';
 import {
@@ -74,15 +76,19 @@ import {
 import {
   deliverLocalOsNotification,
   ensureDevicePushSubscribed,
+  getDefaultPushDestinationUrl,
   getNotificationPermission,
   hasDeliveredNotification,
+  hasDismissedPushPrompt,
   hasInitializedNotificationBaseline,
   initFcmForegroundIfConfigured,
   isNotificationRelevantToUser,
   isPushSupported,
   markNotificationBaselineInitialized,
   markNotificationDelivered,
+  markPushPromptDismissed,
   requestPushPermission,
+  resolvePushDestination,
   syncRawPushSubscription,
   unsubscribeDevicePush,
 } from '../services/pushNotificationService';
@@ -147,11 +153,14 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
     getNotificationPermission()
   );
   const [pushBannerDismissed, setPushBannerDismissed] = useState(false);
+  const handledInitialDestRef = useRef(false);
   const [headsUpNotif, setHeadsUpNotif] = useState<{
     id: string;
     title: string;
     body: string;
     timeLabel: string;
+    url?: string;
+    category?: string;
   } | null>(null);
 
   // Navigation state
@@ -650,6 +659,10 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
     setBusyAuth(true);
     try {
       const res = await signInWithPopup(auth, googleProvider);
+      const credential = GoogleAuthProvider.credentialFromResult(res);
+      if (credential?.accessToken) {
+        setGmailAccessToken(credential.accessToken);
+      }
       if (res.user) {
         await res.user.getIdToken(true).catch(() => {});
         await syncSignedInUser(res.user);
@@ -707,6 +720,7 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
       }
       await recordLogoutEvent(fbUser.uid, profile, sessionStartRef.current);
     }
+    setGmailAccessToken(null);
     await signOut(auth);
     setProfile(null);
     setAuthError(null);
@@ -794,29 +808,91 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
     [myRegistrations]
   );
 
+  const navigateToPushDestination = useCallback(
+    (input?: { url?: string; destination?: string; category?: string }) => {
+      const dest = resolvePushDestination(input);
+      setNoticeSeen(true);
+      if (dest === 'contests') {
+        setMatchView({
+          open: true,
+          mode: 'All',
+          title: 'MY CONTESTS',
+          onlyMine: true,
+          tab: 'ongoing',
+        });
+      } else if (dest === 'wallet') {
+        setMatchView((v) => ({ ...v, open: false }));
+        setBottomTab('account');
+        setAccountSubView('wallet');
+      } else if (dest === 'support') {
+        setMatchView((v) => ({ ...v, open: false }));
+        setBottomTab('account');
+        setAccountSubView('support');
+      } else {
+        setMatchView((v) => ({ ...v, open: false }));
+        setBottomTab('account');
+        setAccountSubView('announcements');
+      }
+    },
+    []
+  );
+
+  // Sync per-user prompt dismissal and handle notification launch query param (?dest=...)
+  useEffect(() => {
+    if (!profile) return;
+    setPushBannerDismissed(hasDismissedPushPrompt(profile.uid));
+    if (handledInitialDestRef.current) return;
+    handledInitialDestRef.current = true;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const dest = params.get('dest');
+      if (dest) {
+        navigateToPushDestination({ destination: dest });
+        params.delete('dest');
+        const nextSearch = params.toString();
+        window.history.replaceState(
+          {},
+          '',
+          `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`
+        );
+      }
+    } catch {
+      // Ignore URL parse issues
+    }
+  }, [profile?.uid, navigateToPushDestination]);
+
   // Foreground FCM & Real-time OS/Heads-up Notification Delivery
   useEffect(() => {
     if (!profile) return undefined;
     let unsubFcm = () => {};
     void initFcmForegroundIfConfigured(app, (payload) => {
+      const destUrl = payload.url || '/';
       if (profile.importanceNotice !== false) {
         setHeadsUpNotif({
-          id: `fcm_${Date.now()}`,
+          id: payload.tag || `fcm_${Date.now()}`,
           title: payload.title,
           body: payload.body,
           timeLabel: 'now',
+          url: destUrl,
+          category: payload.category,
         });
       }
       void deliverLocalOsNotification({
         title: payload.title,
         body: payload.body,
         icon: payload.icon || pubSet.logoUrl || DEFAULT_LOGO_URL,
+        tag: payload.tag,
+        data: {
+          url: destUrl,
+          category: payload.category || '',
+        },
+        onTap: () => navigateToPushDestination({ url: destUrl, category: payload.category }),
       });
     }).then((fn) => {
       unsubFcm = fn;
     });
     return () => unsubFcm();
-  }, [profile?.uid, profile?.importanceNotice, pubSet.logoUrl]);
+  }, [profile?.uid, profile?.importanceNotice, pubSet.logoUrl, navigateToPushDestination]);
 
   useEffect(() => {
     if (!profile || mergedNotifications.length === 0) return;
@@ -838,11 +914,18 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
 
     unseen.forEach((n) => {
       markNotificationDelivered(profile.uid, n.id);
+      const destUrl = getDefaultPushDestinationUrl(n.category);
       void deliverLocalOsNotification({
         title: n.title,
         body: n.message,
         icon: pubSet.logoUrl || DEFAULT_LOGO_URL,
         tag: n.id,
+        data: {
+          notificationId: n.id,
+          category: n.category,
+          url: destUrl,
+        },
+        onTap: () => navigateToPushDestination({ url: destUrl, category: n.category }),
       });
     });
 
@@ -854,9 +937,11 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
         title: latest.title,
         body: latest.message,
         timeLabel: 'now',
+        url: getDefaultPushDestinationUrl(latest.category),
+        category: latest.category,
       });
     }
-  }, [mergedNotifications, profile, hasAnyRegistration, pubSet.logoUrl]);
+  }, [mergedNotifications, profile, hasAnyRegistration, pubSet.logoUrl, navigateToPushDestination]);
 
   // Sync device Web Push subscription whenever user grants permission or eligibility changes
   useEffect(() => {
@@ -901,6 +986,9 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
         notificationId?: string;
         title?: string;
         body?: string;
+        url?: string;
+        category?: string;
+        data?: { url?: string; destination?: string; category?: string };
         subscription?: PushSubscriptionJSON;
       };
       if (msg.type === 'AG_PUSH_RECEIVED') {
@@ -914,13 +1002,12 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
             title: msg.title,
             body: msg.body,
             timeLabel: 'now',
+            url: msg.url,
+            category: msg.category,
           });
         }
       } else if (msg.type === 'AG_NOTIFICATION_CLICKED') {
-        setMatchView((v) => ({ ...v, open: false }));
-        setBottomTab('account');
-        setAccountSubView('announcements');
-        setNoticeSeen(true);
+        navigateToPushDestination(msg.data);
       } else if (msg.type === 'AG_PUSH_SUBSCRIPTION_CHANGED' && msg.subscription) {
         void fbUser
           .getIdToken()
@@ -953,6 +1040,7 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
     profile?.matchesPlayed,
     profile?.importanceNotice,
     hasAnyRegistration,
+    navigateToPushDestination,
   ]);
 
   const handleEnablePushAlerts = async () => {
@@ -1257,11 +1345,12 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
             <button
               type="button"
               onClick={() => {
+                const navData = {
+                  url: headsUpNotif.url,
+                  category: headsUpNotif.category,
+                };
                 setHeadsUpNotif(null);
-                setNoticeSeen(true);
-                setMatchView((v) => ({ ...v, open: false }));
-                setBottomTab('account');
-                setAccountSubView('announcements');
+                navigateToPushDestination(navData);
               }}
               className="flex-1 min-w-0 text-left"
             >
@@ -1327,30 +1416,39 @@ export default function PlayerApp({ onOpenAdmin }: PlayerAppProps = {}) {
               </div>
             ) : null}
 
-            {isPushSupported() && pushPermission === 'default' && !pushBannerDismissed ? (
+            {isPushSupported() && pushPermission !== 'granted' && !pushBannerDismissed ? (
               <div className="rounded-2xl border border-amber-500/40 bg-[#121e3f] px-4 py-3 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <BellRing className="w-5 h-5 text-amber-400 shrink-0" />
                   <div className="min-w-0">
                     <p className="text-xs font-extrabold text-white truncate">
-                      Turn on Match &amp; Room Alerts
+                      {pushPermission === 'denied'
+                        ? 'Notifications Blocked in Browser'
+                        : 'Turn on Match & Room Alerts'}
                     </p>
-                    <p className="text-[11px] text-[#94a3b8] truncate">
-                      Get phone notification drawer alerts for match time &amp; Room ID
+                    <p className="text-[11px] text-[#94a3b8]">
+                      {pushPermission === 'denied'
+                        ? 'Open Site Settings → Notifications → Allow so Room ID, wallet & match alerts appear on your phone tray.'
+                        : 'Receive Room ID, match time, prize & wallet alerts even when AG BATTLE is closed'}
                     </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {pushPermission === 'default' ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleEnablePushAlerts()}
+                      className="h-8 px-3 rounded-lg bg-[#1ea1ff] text-[11px] font-extrabold text-white"
+                    >
+                      Enable
+                    </button>
+                  ) : null}
                   <button
                     type="button"
-                    onClick={() => void handleEnablePushAlerts()}
-                    className="h-8 px-3 rounded-lg bg-[#1ea1ff] text-[11px] font-extrabold text-white"
-                  >
-                    Enable
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPushBannerDismissed(true)}
+                    onClick={() => {
+                      markPushPromptDismissed(profile.uid);
+                      setPushBannerDismissed(true);
+                    }}
                     className="w-7 h-7 rounded-lg text-slate-400 hover:text-white flex items-center justify-center"
                     aria-label="Dismiss"
                   >

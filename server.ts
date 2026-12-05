@@ -42,13 +42,25 @@ interface PushJob {
   title: string;
   message: string;
   category: string;
-  targetType: 'all' | 'group' | 'user';
+  targetType: 'all' | 'group' | 'user' | 'users';
   targetGroup?: 'active' | 'verified' | 'participants';
   targetUserId?: string;
+  targetUserIds?: string[];
   icon: string;
   url: string;
   scheduledForMs?: number;
   createdAtMs: number;
+}
+
+interface PushDeliveryStat {
+  notificationId: string;
+  totalTargets: number;
+  sent: number;
+  failed: number;
+  pruned: number;
+  scheduled: boolean;
+  scheduledForMs?: number;
+  updatedAtMs: number;
 }
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -57,12 +69,14 @@ const DATA_DIR = path.resolve(ROOT_DIR, '.data');
 const VAPID_FILE = path.resolve(DATA_DIR, 'vapid-keys.json');
 const SUBS_FILE = path.resolve(DATA_DIR, 'push-subscriptions.json');
 const SCHEDULED_FILE = path.resolve(DATA_DIR, 'scheduled-pushes.json');
+const STATS_FILE = path.resolve(DATA_DIR, 'push-delivery-stats.json');
 const SUPER_ADMIN_EMAIL = 'adhikarygamingyt@gmail.com';
 const ALLOWED_ADMIN_ROLES = new Set([
   'super_admin',
   'admin',
   'tournament_manager',
   'support_manager',
+  'finance_manager',
 ]);
 
 function readFirebaseConfig(): FirebaseAppletConfig {
@@ -83,15 +97,28 @@ function ensureDataDir(): void {
   }
 }
 
-function loadOrCreateVapidKeys(): { publicKey: string; privateKey: string; subject: string } {
-  const envPublic = (process.env.VAPID_PUBLIC_KEY || '').trim();
-  const envPrivate = (process.env.VAPID_PRIVATE_KEY || '').trim();
-  const envSubject = (process.env.VAPID_SUBJECT || '').trim() || `mailto:${SUPER_ADMIN_EMAIL}`;
+function normalizeVapidSubject(rawSubject: string): string {
+  const fallback = `mailto:${SUPER_ADMIN_EMAIL}`;
+  const trimmed = rawSubject.trim();
+  if (!trimmed) return fallback;
 
-  if (envPublic && envPrivate) {
-    return { publicKey: envPublic, privateKey: envPrivate, subject: envSubject };
+  const candidate =
+    trimmed.includes('@') && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+      ? `mailto:${trimmed}`
+      : trimmed;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'mailto:' || parsed.protocol === 'https:') {
+      return candidate;
+    }
+  } catch {
+    // Fallback below
   }
+  return fallback;
+}
 
+function getOrGenerateStoredVapidKeys(): { publicKey: string; privateKey: string } {
   ensureDataDir();
   if (fs.existsSync(VAPID_FILE)) {
     try {
@@ -100,7 +127,7 @@ function loadOrCreateVapidKeys(): { publicKey: string; privateKey: string; subje
         privateKey?: string;
       };
       if (saved.publicKey && saved.privateKey) {
-        return { publicKey: saved.publicKey, privateKey: saved.privateKey, subject: envSubject };
+        return { publicKey: saved.publicKey, privateKey: saved.privateKey };
       }
     } catch {
       // Regenerate below if corrupted
@@ -113,11 +140,43 @@ function loadOrCreateVapidKeys(): { publicKey: string; privateKey: string; subje
     JSON.stringify({ publicKey: generated.publicKey, privateKey: generated.privateKey }, null, 2),
     { mode: 0o600 }
   );
-  return { publicKey: generated.publicKey, privateKey: generated.privateKey, subject: envSubject };
+  return { publicKey: generated.publicKey, privateKey: generated.privateKey };
+}
+
+function loadOrCreateVapidKeys(): { publicKey: string; privateKey: string; subject: string } {
+  const envPublic = (process.env.VAPID_PUBLIC_KEY || '').trim();
+  const envPrivate = (process.env.VAPID_PRIVATE_KEY || '').trim();
+  const subject = normalizeVapidSubject(process.env.VAPID_SUBJECT || '');
+
+  if (envPublic && envPrivate) {
+    try {
+      setVapidDetails(subject, envPublic, envPrivate);
+      return { publicKey: envPublic, privateKey: envPrivate, subject };
+    } catch (err) {
+      console.warn('Invalid VAPID env keys, falling back to local keys:', err);
+    }
+  }
+
+  const stored = getOrGenerateStoredVapidKeys();
+  try {
+    setVapidDetails(subject, stored.publicKey, stored.privateKey);
+    return { ...stored, subject };
+  } catch (err) {
+    console.warn('Stored VAPID keys failed validation, regenerating:', err);
+    const fresh = generateVAPIDKeys();
+    ensureDataDir();
+    fs.writeFileSync(
+      VAPID_FILE,
+      JSON.stringify({ publicKey: fresh.publicKey, privateKey: fresh.privateKey }, null, 2),
+      { mode: 0o600 }
+    );
+    const safeSubject = `mailto:${SUPER_ADMIN_EMAIL}`;
+    setVapidDetails(safeSubject, fresh.publicKey, fresh.privateKey);
+    return { ...fresh, subject: safeSubject };
+  }
 }
 
 const vapidConfig = loadOrCreateVapidKeys();
-setVapidDetails(vapidConfig.subject, vapidConfig.publicKey, vapidConfig.privateKey);
 
 function readJsonArray<T>(filePath: string): T[] {
   try {
@@ -138,6 +197,20 @@ function writeJsonArray<T>(filePath: string, data: T[]): void {
 
 let subscriptions: StoredPushSubscription[] = readJsonArray<StoredPushSubscription>(SUBS_FILE);
 let scheduledJobs: PushJob[] = readJsonArray<PushJob>(SCHEDULED_FILE);
+let deliveryStats: PushDeliveryStat[] = readJsonArray<PushDeliveryStat>(STATS_FILE);
+
+function recordDeliveryStat(stat: PushDeliveryStat): void {
+  const idx = deliveryStats.findIndex((s) => s.notificationId === stat.notificationId);
+  if (idx >= 0) {
+    deliveryStats[idx] = stat;
+  } else {
+    deliveryStats.push(stat);
+  }
+  if (deliveryStats.length > 250) {
+    deliveryStats = deliveryStats.slice(-250);
+  }
+  writeJsonArray(STATS_FILE, deliveryStats);
+}
 
 function hashEndpoint(endpoint: string): string {
   return crypto.createHash('sha256').update(endpoint).digest('hex');
@@ -225,7 +298,12 @@ function sanitizeNotificationIcon(rawIcon: unknown): string {
 function sanitizeRelativeUrl(rawUrl: unknown): string {
   if (typeof rawUrl !== 'string') return '/';
   const trimmed = rawUrl.trim();
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && trimmed.length <= 200) {
+  if (
+    trimmed.startsWith('/') &&
+    !trimmed.startsWith('//') &&
+    !trimmed.includes('\\') &&
+    trimmed.length <= 200
+  ) {
     return trimmed;
   }
   return '/';
@@ -292,6 +370,9 @@ async function isAuthorizedAdminCaller(
 function matchesPushTarget(sub: StoredPushSubscription, job: PushJob): boolean {
   if (job.targetType === 'all') return true;
   if (job.targetType === 'user') return Boolean(job.targetUserId && sub.uid === job.targetUserId);
+  if (job.targetType === 'users') {
+    return Boolean(job.targetUserIds && job.targetUserIds.includes(sub.uid));
+  }
   if (job.targetType === 'group') {
     if (job.targetGroup === 'active') return sub.eligibility.active;
     if (job.targetGroup === 'verified') return sub.eligibility.verified;
@@ -306,7 +387,14 @@ async function dispatchPushJob(
 ): Promise<{ totalTargets: number; sent: number; failed: number; pruned: number }> {
   const targets = subscriptions.filter((sub) => matchesPushTarget(sub, job));
   if (targets.length === 0) {
-    return { totalTargets: 0, sent: 0, failed: 0, pruned: 0 };
+    const emptyStats = { totalTargets: 0, sent: 0, failed: 0, pruned: 0 };
+    recordDeliveryStat({
+      notificationId: job.notificationId || job.id,
+      ...emptyStats,
+      scheduled: false,
+      updatedAtMs: Date.now(),
+    });
+    return emptyStats;
   }
 
   // Keep payload well under Web Push 4078-byte encrypted limit
@@ -363,12 +451,19 @@ async function dispatchPushJob(
     writeJsonArray(SUBS_FILE, subscriptions);
   }
 
-  return {
+  const result = {
     totalTargets: targets.length,
     sent,
     failed,
     pruned: expiredHashes.size,
   };
+  recordDeliveryStat({
+    notificationId: job.notificationId || job.id,
+    ...result,
+    scheduled: false,
+    updatedAtMs: Date.now(),
+  });
+  return result;
 }
 
 let runningScheduler = false;
@@ -403,6 +498,29 @@ async function startServer(): Promise<void> {
     res.json({
       configured: true,
       publicKey: vapidConfig.publicKey,
+    });
+  });
+
+  app.get('/api/push/stats', async (req: Request, res: Response) => {
+    const authResult = await verifyFirebaseUser(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const isAdmin = await isAuthorizedAdminCaller(authResult.token, authResult.decoded);
+    if (!isAdmin) {
+      res.status(403).json({ error: 'Administrator privileges required' });
+      return;
+    }
+    const statsById: Record<string, PushDeliveryStat> = {};
+    for (const st of deliveryStats) {
+      statsById[st.notificationId] = st;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      activeDeviceCount: subscriptions.length,
+      uniqueUsersCount: new Set(subscriptions.map((s) => s.uid)).size,
+      statsById,
     });
   });
 
@@ -495,6 +613,7 @@ async function startServer(): Promise<void> {
       targetType?: unknown;
       targetGroup?: unknown;
       targetUserId?: unknown;
+      targetUserIds?: unknown;
       scheduledForMs?: unknown;
       icon?: unknown;
       url?: unknown;
@@ -521,7 +640,9 @@ async function startServer(): Promise<void> {
         : 'push';
 
     const targetType =
-      body.targetType === 'group' || body.targetType === 'user' ? body.targetType : 'all';
+      body.targetType === 'group' || body.targetType === 'user' || body.targetType === 'users'
+        ? body.targetType
+        : 'all';
 
     const targetGroup =
       body.targetGroup === 'verified' || body.targetGroup === 'participants'
@@ -533,8 +654,23 @@ async function startServer(): Promise<void> {
         ? body.targetUserId
         : undefined;
 
+    const targetUserIds = Array.isArray(body.targetUserIds)
+      ? Array.from(
+          new Set(
+            body.targetUserIds
+              .filter((id): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id))
+              .slice(0, 500)
+          )
+        )
+      : undefined;
+
     if (targetType === 'user' && !targetUserId) {
       res.status(400).json({ error: 'Valid targetUserId required for single-user notification' });
+      return;
+    }
+
+    if (targetType === 'users' && (!targetUserIds || targetUserIds.length === 0)) {
+      res.status(400).json({ error: 'Valid targetUserIds required for multi-user notification' });
       return;
     }
 
@@ -552,6 +688,7 @@ async function startServer(): Promise<void> {
       targetType,
       targetGroup: targetType === 'group' ? targetGroup : undefined,
       targetUserId,
+      targetUserIds: targetType === 'users' ? targetUserIds : undefined,
       icon: sanitizeNotificationIcon(body.icon),
       url: sanitizeRelativeUrl(body.url),
       scheduledForMs,
@@ -561,7 +698,18 @@ async function startServer(): Promise<void> {
     if (scheduledForMs && scheduledForMs > Date.now() + 5000) {
       scheduledJobs.push(job);
       writeJsonArray(SCHEDULED_FILE, scheduledJobs);
-      res.json({ ok: true, scheduled: true, scheduledForMs });
+      const plannedTargets = subscriptions.filter((sub) => matchesPushTarget(sub, job)).length;
+      recordDeliveryStat({
+        notificationId: job.notificationId,
+        totalTargets: plannedTargets,
+        sent: 0,
+        failed: 0,
+        pruned: 0,
+        scheduled: true,
+        scheduledForMs,
+        updatedAtMs: Date.now(),
+      });
+      res.json({ ok: true, scheduled: true, scheduledForMs, totalTargets: plannedTargets });
       return;
     }
 
@@ -584,10 +732,14 @@ async function startServer(): Promise<void> {
       app.get('/@vite/client', async (_req: Request, res: Response, next: NextFunction) => {
         try {
           const result = await vite.transformRequest('/@vite/client');
-          if (!result || !result.code.includes('await wsTransport.connect(handlers);')) {
+          if (!result || !result.code) {
             return next();
           }
-          const patched = result.code.replace('await wsTransport.connect(handlers);', 'return;');
+          const patched = result.code
+            .replace('await wsTransport.connect(handlers);', 'return;')
+            .replace('await wsTransport.disconnect();', 'return;')
+            .replace('wsTransport.send(data);', 'return;')
+            .replace('ws.send(JSON.stringify(data));', 'if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));');
           res.type('application/javascript').send(patched);
         } catch {
           next();

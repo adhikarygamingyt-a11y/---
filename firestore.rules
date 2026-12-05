@@ -907,7 +907,7 @@ service cloud.firestore {
 
     match /admins/{adminId} {
       allow get: if isValidId(adminId) && (isAdmin() || isOwner(adminId));
-      allow list: if isAdmin() && resource.data.email is string;
+      allow list: if isAdmin();
       allow create, update: if isSuperAdmin() && isValidId(adminId) && isValidAdminGrant(incoming());
       allow delete: if isSuperAdmin() && isValidId(adminId) && adminId != request.auth.uid;
     }

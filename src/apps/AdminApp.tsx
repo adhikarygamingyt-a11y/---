@@ -1,4 +1,10 @@
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  User,
+} from 'firebase/auth';
 import {
   collection,
   doc,
@@ -49,6 +55,8 @@ import {
 import { AdminUserDetailModal, UserDetailTab } from '../components/AdminUserDetailModal';
 import { AdminUsersPanel } from '../components/AdminUsersPanel';
 import { BrandHeader } from '../components/BrandHeader';
+import { GmailWorkspacePanel } from '../components/GmailWorkspacePanel';
+import { GoogleSignInButton } from '../components/GoogleSignInButton';
 import { RedeemCodePhoto, UpiMethodPhoto } from '../components/PaymentMethodArtwork';
 import { ToastBar } from '../components/ToastBar';
 import {
@@ -57,6 +65,7 @@ import {
   googleProvider,
   handleFirestoreError,
   OperationType,
+  setGmailAccessToken,
 } from '../firebase';
 import {
   AdminActorMeta,
@@ -66,6 +75,7 @@ import {
   adminToggleUserVerified,
   adminUpdateSlotApproval,
   adminUpdateSuspiciousFlag,
+  dispatchAdminPushQuietly,
   exportTransactionsCsv,
   hasAdminPermission,
   loadMyAdminGrant,
@@ -496,7 +506,7 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
     );
 
     const unsubAdmins = onSnapshot(
-      query(collection(db, 'admins'), where('email', '>=', '')),
+      collection(db, 'admins'),
       (snap) => {
         setAdminsList(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AdminGrant, 'id'>) }))
@@ -567,7 +577,11 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
   const handleGoogleSignIn = async () => {
     setBusyAuth(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const res = await signInWithPopup(auth, googleProvider);
+      const credential = GoogleAuthProvider.credentialFromResult(res);
+      if (credential?.accessToken) {
+        setGmailAccessToken(credential.accessToken);
+      }
     } catch (err) {
       showToast(formatAuthError(err));
     } finally {
@@ -591,6 +605,7 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
   };
 
   const handleLogout = async () => {
+    setGmailAccessToken(null);
     await signOut(auth);
   };
 
@@ -693,6 +708,21 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
         },
         actorMeta
       );
+      if (draft.room.trim()) {
+        const participantIds = Array.from(
+          new Set((slotsByTournament[t.id] || []).map((s) => s.userId).filter(Boolean))
+        );
+        if (participantIds.length > 0) {
+          void dispatchAdminPushQuietly({
+            title: `Room ID & Password Live 🔑`,
+            message: `${t.title} custom room credentials are now available in My Contests! Join 10 mins before start.`,
+            category: 'tournament',
+            targetType: 'users',
+            targetUserIds: participantIds,
+            url: '/?dest=contests',
+          });
+        }
+      }
       showToast('Room details published');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to publish room');
@@ -724,6 +754,14 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
         },
         actorMeta
       );
+      void dispatchAdminPushQuietly({
+        title: `Tournament Prize Won 🏆`,
+        message: `Congrats ${matched.ign}! You received ${totalCoins} 𝐀𝐆 prize coins for ${winnerTarget.title} (${kills} kills).`,
+        category: 'reward',
+        targetType: 'user',
+        targetUserId: matched.uid,
+        url: '/?dest=wallet',
+      });
       showToast(`${totalCoins} coins sent to ${matched.ign}`);
       setWinnerTarget(null);
       setWinnerEmailOrUid('');
@@ -780,6 +818,17 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
         },
         actorMeta
       );
+      const creditedCoins = Math.round(p.amount * (pubSet.coinRate || 1));
+      void dispatchAdminPushQuietly({
+        title: ok ? `Deposit Approved ✅` : `Deposit Rejected ❌`,
+        message: ok
+          ? `Your Rs. ${p.amount} deposit (UTR ${p.utr}) was approved and ${creditedCoins} 𝐀𝐆 coins were added to your wallet.`
+          : `Your Rs. ${p.amount} deposit request (UTR ${p.utr}) was rejected. Open Wallet to check details.`,
+        category: 'reward',
+        targetType: 'user',
+        targetUserId: p.userId,
+        url: '/?dest=wallet',
+      });
       showToast(ok ? 'Approved. Coins added to player' : 'Payment rejected');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to update payment');
@@ -817,6 +866,22 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
         },
         actorMeta
       );
+      void dispatchAdminPushQuietly({
+        title: ok
+          ? w.method === 'google_play'
+            ? `Redeem Code Delivered 🎁`
+            : `UPI Payout Approved 💸`
+          : `Withdrawal Rejected & Refunded`,
+        message: ok
+          ? w.method === 'google_play'
+            ? `Your Rs. ${w.amountRs} Google Play Redeem Code is ready in your AG BATTLE Wallet!`
+            : `Your Rs. ${w.amountRs} UPI withdrawal has been approved and processed.`
+          : `Your Rs. ${w.amountRs} withdrawal was rejected and ${w.coinsRequested} 𝐀𝐆 coins were refunded to your wallet.`,
+        category: 'reward',
+        targetType: 'user',
+        targetUserId: w.userId,
+        url: '/?dest=wallet',
+      });
       showToast(
         ok
           ? w.method === 'google_play'
@@ -834,27 +899,36 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
     if (!annTitle.trim() || !annBody.trim()) {
       return showToast('Enter announcement title and message');
     }
+    const cleanTitle = annTitle.trim();
+    const cleanBody = annBody.trim();
     setBusyAnn(true);
     try {
       await createAnnouncementItem({
-        title: annTitle,
+        title: cleanTitle,
         category: annCategory,
-        body: annBody,
+        body: cleanBody,
       });
       await writeAdminActivityLog(
         {
           action: 'Published Announcement',
           category: 'notification',
           targetType: 'announcement',
-          targetId: annTitle.slice(0, 48),
-          targetLabel: annTitle,
-          details: `[${annCategory}] ${annBody.slice(0, 120)}`,
+          targetId: cleanTitle.slice(0, 48),
+          targetLabel: cleanTitle,
+          details: `[${annCategory}] ${cleanBody.slice(0, 120)}`,
         },
         actorMeta
       );
+      void dispatchAdminPushQuietly({
+        title: cleanTitle.slice(0, 120),
+        message: cleanBody.slice(0, 500),
+        category: 'push',
+        targetType: 'all',
+        url: '/?dest=announcements',
+      });
       setAnnTitle('');
       setAnnBody('');
-      showToast('Announcement published');
+      showToast('Announcement published & push dispatched');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to publish announcement');
     } finally {
@@ -1088,32 +1162,11 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
                 Sign in with an authorized administrator account to manage tournaments, room IDs,
                 players, and payouts.
               </p>
-              <button
-                type="button"
-                className="ag-btn g"
-                disabled={busyAuth}
+              <GoogleSignInButton
+                label="Sign in with Google"
+                loading={busyAuth}
                 onClick={handleGoogleSignIn}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="#4285F4"
-                    d="M23.7 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.6c-.3 1.5-1.1 2.7-2.4 3.6v3h3.9c2.3-2.1 3.6-5.2 3.6-8.7z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 24c3.2 0 6-1.1 8-2.9l-3.9-3c-1.1.7-2.5 1.2-4.1 1.2-3.2 0-5.9-2.1-6.9-5H1.1v3.1C3.1 21.4 7.2 24 12 24z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.1 14.3c-.2-.7-.4-1.5-.4-2.3s.2-1.6.4-2.3V6.6H1.1C.4 8.2 0 10.1 0 12s.4 3.8 1.1 5.4l4-3.1z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 4.8c1.8 0 3.3.6 4.6 1.8l3.4-3.4C18 1.2 15.2 0 12 0 7.2 0 3.1 2.6 1.1 6.6l4 3.1c1-2.9 3.7-4.9 6.9-4.9z"
-                  />
-                </svg>
-                <span>{busyAuth ? 'Connecting...' : 'Sign in with Google'}</span>
-              </button>
+              />
 
               <div className="flex items-center gap-3 my-4">
                 <div className="h-px flex-1 bg-[#1b2d56]" />
@@ -1203,6 +1256,7 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
       badge: pendingSupportCount,
       perm: 'support',
     },
+    { id: 'gmail', label: 'Gmail Inbox', icon: <Mail className="w-4 h-4 shrink-0" />, perm: 'support' },
     { id: 'push', label: 'Push Alerts', icon: <Bell className="w-4 h-4 shrink-0" />, perm: 'notifications' },
     { id: 'ann', label: 'Announcements', icon: <Megaphone className="w-4 h-4 shrink-0" />, perm: 'notifications' },
     { id: 'ban', label: 'Mode Banners', icon: <ImageIcon className="w-4 h-4 shrink-0" />, perm: 'tournaments' },
@@ -1581,9 +1635,16 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
                                 message: `${t.mode} (${t.time}) · Prize ${t.prize} 𝐀𝐆!\nOpen AG BATTLE & get ready for the match!`,
                                 category: 'tournament',
                                 targetType: 'all',
+                                url: '/?dest=contests',
                               },
                               actorMeta
-                            ).then(() => showToast('Match alert dispatched to players!'));
+                            ).then((res) =>
+                              showToast(
+                                res.totalTargets
+                                  ? `Match alert sent (${res.sent ?? 0}/${res.totalTargets} device(s))`
+                                  : 'Match alert dispatched to players!'
+                              )
+                            );
                           }}
                         >
                           <Send className="w-3 h-3" />
@@ -2350,6 +2411,18 @@ export default function AdminApp({ onOpenPlayer }: AdminAppProps = {}) {
         {/* SUPPORT TICKETS & CHEAT REPORTS TAB */}
         {atab === 'support' && (
           <SupportManagementView tickets={supportTickets} actor={actorMeta} showToast={showToast} />
+        )}
+
+        {/* GMAIL INBOX TAB */}
+        {atab === 'gmail' && (
+          <main>
+            <GmailWorkspacePanel
+              title="AG BATTLE Gmail Console"
+              subtitle="Read player support emails, compose announcements, and manage drafts via Google Gmail"
+              mode="admin"
+              showToast={showToast}
+            />
+          </main>
         )}
 
         {/* TARGETED PUSH NOTIFICATIONS TAB */}
